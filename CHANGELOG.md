@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 1.2.4
+
+### Changed
+
+- Refined Chinese public documentation (`README.zh-CN.md`), adding `assetLocks` (`knowledgeAssets.globs` / `knowledge_assets`) coverage details and synchronizing installation coordinates in lockstep with `artifact-chain-assistant` 1.2.4. No runtime, CLI, API, or schema changes.
+
 ## 1.2.3
 
 ### Added
