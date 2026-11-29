@@ -77,12 +77,78 @@ declare function parseTargetSelector(value: string): ArtifactTarget;
  */
 declare function resolveCliTarget(flags: Record<string, string | boolean>, schema: ArtifactSchema): ArtifactTarget;
 
+type ChangeTriageCategory = 'structural_relation' | 'substantive_semantic' | 'cosmetic_prose';
+type ChangeTriageAction = 'auto_refresh_lock' | 'sync_downstream';
+interface ArtifactDiffSignals {
+    frontmatterIdentityChanged: boolean;
+    frontmatterRelationsChanged: boolean;
+    codeAnnotationsChanged: boolean;
+    headingSkeletonChanged: boolean;
+    codeOrTableStructureChanged: boolean;
+    gwtOrCriteriaChanged: boolean;
+    normativeRulesChanged: boolean;
+    structuredDataChanged: boolean;
+}
+interface ArtifactDiffClassification {
+    filePath: string;
+    classification: ChangeTriageCategory;
+    recommendedAction: ChangeTriageAction;
+    statusBadge: '🟢 免重审自动刷锁' | '🟠 待增量同步';
+    reasons: string[];
+    signals: ArtifactDiffSignals;
+}
+interface DownstreamSyncItem {
+    uid: string;
+    type: string;
+    code: string;
+    title: string;
+    path: string;
+    via: string[];
+    edgeKinds: string[];
+    statusBadge: '🟠 待增量同步';
+}
+interface FileChangeTriageEntry extends ArtifactDiffClassification {
+    changeStatus: 'modified' | 'added' | 'deleted' | 'untracked';
+    directNodeUids: string[];
+    downstreamSyncRequired: DownstreamSyncItem[];
+}
+interface RepositoryChangeTriageOptions {
+    root: string;
+    base?: string;
+    staged?: boolean;
+    mode?: 'worktree' | 'staged' | 'base' | 'paths';
+    paths?: string[];
+    schema?: ArtifactSchema;
+    graph?: ArtifactGraph;
+}
+interface RepositoryChangeTriageReport {
+    schemaVersion: '1.0';
+    root: string;
+    mode: 'worktree' | 'staged' | 'base' | 'paths';
+    base?: string;
+    files: FileChangeTriageEntry[];
+    summary: {
+        totalChangedFiles: number;
+        cosmeticProseCount: number;
+        substantiveSemanticCount: number;
+        structuralRelationCount: number;
+        autoRefreshLockFiles: string[];
+        downstreamSyncRequiredCount: number;
+    };
+    downstreamSyncRequired: DownstreamSyncItem[];
+    writes: 'none';
+}
+declare function classifyArtifactDiff(beforeText: string | null | undefined, afterText: string | null | undefined, filePath: string): ArtifactDiffClassification;
+declare function triageRepositoryChanges(options: RepositoryChangeTriageOptions): Promise<RepositoryChangeTriageReport>;
+declare function renderRepositoryChangeTriageMarkdown(report: RepositoryChangeTriageReport): string;
+
 type ImpactMode = 'worktree' | 'staged' | 'base' | 'paths';
 interface ImpactOptions {
     mode?: ImpactMode;
     base?: string;
     paths?: string[];
     schema?: ArtifactSchema;
+    triage?: boolean;
 }
 interface ImpactNodeRef {
     uid: string;
@@ -111,6 +177,7 @@ interface ImpactReport {
     scopedUnresolvedPaths: string[];
     graphControlPaths: string[];
     unmappedPaths: string[];
+    triage?: RepositoryChangeTriageReport;
     writes: 'none';
 }
 declare function computeImpact(root: string, options?: ImpactOptions): Promise<ImpactReport>;
@@ -2148,6 +2215,257 @@ declare function refreshBidirectionalAlignmentLocks(root: string, opts?: Alignme
 declare function renderBidirectionalAlignmentAuditMarkdown(result: BidirectionalAlignmentAuditResult): string;
 declare function renderBidirectionalAlignmentLockMarkdown(result: RefreshBidirectionalAlignmentResult): string;
 
+type CompletenessDimension = 'value' | 'ontology' | 'epistemology' | 'methodology';
+declare const ALL_COMPLETENESS_DIMENSIONS: readonly CompletenessDimension[];
+type SkillBindingSurface = 'skill' | 'skill-family' | 'web-ui' | 'api' | 'cli' | 'desktop' | 'portfolio' | 'general';
+interface ProfileSelectionSignalObject {
+    id: string;
+    label: string;
+    keywords: string[];
+    recommendedTier?: string;
+    weight?: number;
+}
+type ProfileSelectionSignal = string | ProfileSelectionSignalObject;
+interface ProfileArtifactNode {
+    type: string;
+    displayName: string;
+    dimension: CompletenessDimension;
+    required: boolean;
+    description?: string;
+    format?: 'markdown' | 'json' | 'yaml';
+    idField?: string;
+    idPatterns?: string[];
+    defaultPaths?: string[];
+}
+interface ProfileAllowedEdge {
+    from: string;
+    to: string;
+    kind: string;
+    description?: string;
+}
+interface SkillBindingRef {
+    skillFamily: string;
+    entry: string;
+    surface?: SkillBindingSurface;
+    condition?: string;
+    purpose?: string;
+}
+interface ProfileSkillBindings {
+    generate: SkillBindingRef[];
+    deterministicCheck: SkillBindingRef[];
+    independentReview: SkillBindingRef[];
+    test: SkillBindingRef[];
+    release: SkillBindingRef[];
+    optionalAddons?: SkillBindingRef[];
+}
+interface ProfileConditionalNode {
+    type: string;
+    condition: string;
+}
+interface ProfileTierDefinition {
+    title: string;
+    summary: string;
+    extendsTier?: string;
+    extendsPack?: string;
+    includedNodes: string[];
+    manualConfirmations?: string[];
+    conditionalNodes?: ProfileConditionalNode[];
+    skillBindings?: Partial<ProfileSkillBindings>;
+    exitGates?: string[];
+}
+interface ForbiddenSkillRule {
+    skillFamily: string;
+    surface: SkillBindingSurface;
+    reason: string;
+}
+interface ProfileExitGate {
+    id: string;
+    title: string;
+    check: string;
+    blocking: boolean;
+}
+interface ProfilePack {
+    schemaVersion: '1.0';
+    id: string;
+    version: string;
+    title: string;
+    summary: string;
+    defaultTier?: string;
+    selectionSignals: ProfileSelectionSignal[];
+    tiers: Record<string, ProfileTierDefinition>;
+    artifactNodes: ProfileArtifactNode[];
+    allowedEdges: ProfileAllowedEdge[];
+    skillBindings: ProfileSkillBindings;
+    forbiddenSkills?: ForbiddenSkillRule[];
+    exitGates: ProfileExitGate[];
+}
+interface DimensionCompletenessReport {
+    complete: boolean;
+    coveredDimensions: CompletenessDimension[];
+    missingDimensions: CompletenessDimension[];
+    byDimension: Record<CompletenessDimension, ProfileArtifactNode[]>;
+    warnings: string[];
+}
+interface ExplainedProfilePack {
+    packId: string;
+    version: string;
+    title: string;
+    summary: string;
+    tier: string;
+    tierTitle: string;
+    tierSummary: string;
+    inheritanceChain: string[];
+    manualConfirmations: string[];
+    artifactNodes: ProfileArtifactNode[];
+    conditionalNodes: ProfileConditionalNode[];
+    allowedEdges: ProfileAllowedEdge[];
+    skillBindings: ProfileSkillBindings;
+    surfaceTestRouting: Record<string, SkillBindingRef[]>;
+    forbiddenSkills: ForbiddenSkillRule[];
+    exitGates: ProfileExitGate[];
+    completeness: DimensionCompletenessReport;
+}
+interface ComposedProfilePack {
+    schemaVersion: '1.0';
+    specs: string[];
+    packs: Array<{
+        id: string;
+        version: string;
+        tier: string;
+        title: string;
+    }>;
+    inheritanceChains: Record<string, string[]>;
+    artifactNodes: ProfileArtifactNode[];
+    conditionalNodes: ProfileConditionalNode[];
+    allowedEdges: ProfileAllowedEdge[];
+    skillBindings: ProfileSkillBindings;
+    surfaceTestRouting: Record<string, SkillBindingRef[]>;
+    forbiddenSkills: ForbiddenSkillRule[];
+    exitGates: ProfileExitGate[];
+    completeness: DimensionCompletenessReport;
+}
+interface ProfileWizardAnswers {
+    text?: string;
+    keywords?: string[];
+    projectShapes?: string[];
+    goals?: string[];
+    hasWebUi?: boolean;
+    hasApi?: boolean;
+    hasCli?: boolean;
+    hasDesktop?: boolean;
+    hasSkill?: boolean;
+    isMultiHostSkillFamily?: boolean;
+    isMultiRepoPortfolio?: boolean;
+    needsProcessModeling?: boolean;
+    needsCostModeling?: boolean;
+    complexity?: 'lightweight' | 'standard' | 'enterprise';
+}
+interface ProfileMatchResult {
+    packId: string;
+    tier: string;
+    packTitle: string;
+    tierTitle: string;
+    score: number;
+    matchedSignals: string[];
+    recommendedAddons: string[];
+    reason: string;
+}
+type ProfilePackErrorCode = 'PROFILE_SCHEMA_INVALID' | 'PROFILE_DUPLICATE_ID' | 'PROFILE_NOT_FOUND' | 'PROFILE_TIER_NOT_FOUND' | 'PROFILE_INHERITANCE_CYCLE' | 'PROFILE_NODE_UNDEFINED' | 'PROFILE_NODE_DIMENSION_CONFLICT' | 'PROFILE_NODE_CONTRACT_CONFLICT' | 'PROFILE_SKILL_CONFLICT' | 'PROFILE_SPEC_INVALID';
+declare class ProfilePackError extends Error {
+    readonly code: ProfilePackErrorCode;
+    readonly details?: Record<string, unknown> | undefined;
+    constructor(code: ProfilePackErrorCode, message: string, details?: Record<string, unknown> | undefined);
+}
+interface ProjectProfileCheckReport {
+    schemaVersion: '1.0';
+    root: string;
+    configExists: boolean;
+    configured: boolean;
+    valid: boolean;
+    declaredSpecs: string[];
+    composed?: ComposedProfilePack;
+    errors: Array<{
+        code: string;
+        path: string;
+        message: string;
+    }>;
+    warnings: Array<{
+        code: string;
+        path: string;
+        message: string;
+    }>;
+    writes: 'none';
+}
+declare function parseProfilePackSpec(spec: string): {
+    packId: string;
+    tier?: string;
+};
+declare function validateProfilePack(pack: unknown): {
+    valid: boolean;
+    errors: string[];
+};
+declare function checkProfileDimensionCompleteness(target: ProfilePack | ComposedProfilePack | ExplainedProfilePack, options?: {
+    tier?: string;
+}): DimensionCompletenessReport;
+declare class ProfilePackRegistry {
+    private readonly packs;
+    constructor(options?: {
+        loadBuiltIns?: boolean;
+        extraPacks?: ProfilePack[];
+    });
+    private loadBuiltInPacks;
+    list(): ProfilePack[];
+    has(id: string): boolean;
+    get(id: string): ProfilePack | undefined;
+    register(rawPack: unknown, options?: {
+        allowOverride?: boolean;
+    }): ProfilePack;
+    registerFromFile(filePath: string, options?: {
+        allowOverride?: boolean;
+    }): Promise<ProfilePack>;
+    private resolveTierChain;
+    explain(packId: string, tier?: string): ExplainedProfilePack;
+    compose(packSpecs: string[]): ComposedProfilePack;
+    private composeResolvedChains;
+    matchByAnswers(answers: ProfileWizardAnswers): ProfileMatchResult[];
+}
+declare function createProfilePackRegistry(options?: {
+    loadBuiltIns?: boolean;
+    extraPacks?: ProfilePack[];
+}): ProfilePackRegistry;
+declare function getDefaultProfilePackRegistry(): ProfilePackRegistry;
+declare function listBuiltInProfilePacks(): ProfilePack[];
+declare function getProfilePack(id: string, registry?: ProfilePackRegistry): ProfilePack | undefined;
+declare function registerProfilePack(pack: unknown, registry?: ProfilePackRegistry, options?: {
+    allowOverride?: boolean;
+}): ProfilePack;
+declare function loadProfilePackFromFile(filePath: string): Promise<ProfilePack>;
+declare function explainProfilePack(packId: string, tier?: string, registry?: ProfilePackRegistry): ExplainedProfilePack;
+declare function matchProfilePacksByAnswers(answers: ProfileWizardAnswers, registry?: ProfilePackRegistry): ProfileMatchResult[];
+declare function composeProfilePacks(packSpecs: string[], registry?: ProfilePackRegistry): ComposedProfilePack;
+interface NormalizedProfilePacksDeclaration {
+    specs: string[];
+    customFilePaths: string[];
+    customDirs: string[];
+    errors: Array<{
+        path: string;
+        message: string;
+    }>;
+}
+/**
+ * Parse and statically validate top-level `profilePacks` in `artifact-graph.config.yaml`.
+ * Supports either string[] (e.g. ["skill-family:L2", "software-engineering:web"])
+ * or object config { packs?: Array<string | { id, tier?, path? }>, customPaths?: string[], customDirs?: string[] }.
+ */
+declare function normalizeProfilePacksDeclaration(value: unknown, options?: {
+    validateBuiltInRefs?: boolean;
+}): NormalizedProfilePacksDeclaration;
+declare function checkProjectProfilePacks(root: string): Promise<ProjectProfileCheckReport>;
+declare function renderProfileListMarkdown(packs: ProfilePack[]): string;
+declare function renderProfileExplainMarkdown(explained: ExplainedProfilePack): string;
+declare function renderProfileComposeMarkdown(composed: ComposedProfilePack): string;
+declare function renderProfileCheckMarkdown(report: ProjectProfileCheckReport): string;
+
 /** Diagnostics captured by the last successful loadConfig for this schema object. */
 declare function getConfigDiagnostics(schema: ArtifactSchema): ConfigDocumentDiagnosis | undefined;
 declare function parseSafeFrontmatter(raw: string): matter.GrayMatterFile<string>;
@@ -2279,6 +2597,8 @@ interface ArtifactSchema {
     knowledgeAssets?: KnowledgeAssetsConfig;
     /** Optional declarative workspace settings for external workbench tools (e.g. skill-family-studio). */
     studio?: Record<string, unknown>;
+    /** Optional pluggable domain profile pack declarations (string[] or { packs, customPaths, customDirs }). */
+    profilePacks?: unknown;
     /** E2E coverage proof configuration */
     e2e?: {
         /** Minimum executable_ref coverage rate (0-1) for warning */
@@ -2535,6 +2855,7 @@ interface E2eRegistry {
 declare function generateE2eRegistry(root: string, opts?: {
     deterministic?: boolean;
 }): Promise<E2eRegistry>;
+declare function matchConfiguredArtifactTypes(path: string, schema: ArtifactSchema): string[];
 declare function matchesConfiguredArtifactPath(path: string, schema: ArtifactSchema): boolean;
 interface DiscoverOptions {
     limit?: number;
@@ -2554,4 +2875,4 @@ declare function discoverTargets(graph: ArtifactGraph, options?: DiscoverOptions
 declare function resolveArtifactContext(graph: ArtifactGraph, opts: ContextOptions): ContextManifest;
 declare function formatContextMarkdown(manifest: ContextManifest): string;
 
-export { ALWAYS_PRESENT_ITEMS as ALWAYS_PRESENT, type AddInboxIdeaOptions, type AddInboxIdeaResult, type AlignmentAuditOptions, type AlignmentLockOptions, type ArtifactChainDoctorReport, type ArtifactEdge, type ArtifactEdgeRule, type ArtifactExtraFieldSchema, type ArtifactGraph, type ArtifactGraphCliCandidate, type ArtifactGraphCliResolution, type ArtifactGraphCliSource, type ArtifactNode, type ArtifactRelationEndpoint, type ArtifactRelationLock, type ArtifactSchema, type ArtifactTarget, type ArtifactTypeMetadata, type ArtifactTypeRole, type ArtifactTypeSchema, type AssetVersionLock, type AssetVersionLockOwner, BASELINE_CONSTRAINTS, BASELINE_CONSTRAINTS_COUNT, BASELINE_ITEMS_COUNT, type BatchDefinition, type BidirectionalAlignmentAuditResult, type BidirectionalAlignmentIssue, type BidirectionalAlignmentSeverity, type ByteRange, CONTRACTS_PACKAGE_NAME, CONTRACT_ERROR_CODES, type CanonicalIR, type CheckProfessionalOptions, type CheckProfessionalResult, type CollectChangedPathsOptions, type ConfigDiagnostic, type ConfigDocumentDiagnosis, type ContextItem, type ContextManifest, type ContextMode, type ContextOptions, type ContextTier, ContractCatalog, type ContractCatalogEntry, type ContractDefinition, ContractError, type ContractErrorCode, type ContractIdentity, ContractRegistry, type ContractRegistryEntry, type ContractSchema, type CoverageBoundaryReport, DEFAULT_INBOX_RELATIVE_PATH, DEFAULT_MAX_CHARS, DEFAULT_SCHEMA, type DeclaredVerificationReference, type DiscoverOptions, E2E_NORMALIZER_CONFIG, type E2eCoverageStats, type E2eCoverageThresholds, type E2eRegistry, type E2eRegistryBatch, type E2eRunnerConfig, type E2eWaiver, type Evidence, type EvidenceObject, type ExecutorType, type ExternalEntryInfo, FILE_SET_RESULT_OBJECT, FOUNDATION_PACKAGE_NAME, type FileSnapshot, type Finding, type FindingLocation, type FindingSeverity, type FindingStatus, type FoundationModule, GRAPH_DOMAIN_CODES, GRAPH_PROVIDER_ENTRY, GRAPH_PROVIDER_ID, type GitChangeMode, type GitChangeResult, type GitHookName, type GraphDomainCode, type HookInstallResult, type ImpactEdgeRef, type ImpactMode, type ImpactNodeRef, type ImpactOptions, type ImpactReport, type ImplementationBlueprintDraft, type ImplementationPacket, type ImplementationSurfaceConfig, type InboxIdea, type InboxIdeaStatus, type InboxMatchCandidate, type InboxMatchKind, type KnowledgeAssetsConfig, type LegacyFieldMapping, type ListInboxIdeasOptions, type ListInboxIdeasResult, type LoadContractOptions, MIN_PROMPT_CHARS, type ManagedHookBlockOptions, type MatchInboxIdeaOptions, type MatchInboxIdeaResult, type MissingDetail, type NodeTimeView, type NormalizationResult, type NormalizerConfig, PORTFOLIO_ALLOCATIONS_PATH, PROFESSIONAL_CONCLUSION_OBJECT, type PacketAuditEntry, type PacketAuditSummary, type PacketCategory, type PacketItem, type PacketOmittedItem, type PacketOptions, type PacketPromptError, type PacketPromptOptions, type PacketTarget, type PacketTargetType, type PacketValidationIssue, type PacketValidationResult, type PartialSupersedeAnnotation, type PolicyCompatibilityResult, type PortfolioAllocationCheckDetail, type PortfolioAllocationEntry, type PortfolioAllocationItem, type PortfolioAllocationsFile, type PortfolioDisposition, type PortfolioItemEvaluation, type PortfolioSatisfactionStatus, type PreparedManagedHookBlock, type Producer, type ProfessionalConclusion, type ProjectConfigDiagnosis, type ProjectPolicy, type PromptValidationIssue, type PromptValidationResult, type ProofReadResult, type ProofReadStatus, type QueryOptions, RESTRUCTURE_MAX_OPERATIONS, RESTRUCTURE_MAX_TOTAL_BYTES, RESTRUCTURE_PLAN_SCHEMA_VERSION, RESTRUCTURE_QUALIFIED_ARCH, RESTRUCTURE_QUALIFIED_FILESYSTEM, RESTRUCTURE_QUALIFIED_PLATFORM, RESTRUCTURE_RECOVERY_JOURNAL_REL_PATH, RESTRUCTURE_RECOVERY_REL_PATH, RESTRUCTURE_RECOVERY_ROOT_MODE, RESTRUCTURE_VALIDATION_TIMEOUT_MS, type ReadProofOptions, type RecordBoundaryResult, type RefreshBidirectionalAlignmentResult, type RelationSemanticsSpec, type RepairData, type RepairValidation, type ResolveArtifactGraphCliOptions, type RestructureApplyInput, type RestructureBoundaryLimits, type RestructureCandidate, type RestructureFileSetApplyOptions, type RestructureFinding, type RestructureInspection, type RestructureMaintenanceOptions, type RestructureMapping, type RestructureMechanismProjection, type RestructureMechanismQualification, type RestructureMechanismRootOptions, type RestructureOperationBoundary, type RestructurePlan, type RestructurePlanDocument, type RestructurePlanOperation, type RestructurePruneInput, type RestructureRecoveryInput, type RestructureRequest, type RestructureResult, type RestructureValidationCallback, type ReviewData, type ReviewDecision, type ReviewMetrics, type ReviewOrderStep, type ReviewResult, type ReviewStatus, type RiskChecklistItem, SPECIALIZED_PARSER_TYPES, type ScanArtifactsOptions, type SchemaValidationResult, TARGET_ARTIFACT_TYPES, type TargetArtifactType, type TimeBucket, type TimeView, type TraceVersionResult, UPSTREAM_BINDINGS_PATH, type UninstallManagedHookBlockOptions, type UpstreamBindingEntry, type UpstreamBindingsFile, VALID_PACKET_TARGET_TYPES, VERSION_INDEX_SCHEMA_VERSION, VERSION_LOCK_PATH, VERSION_LOCK_SCHEMA_VERSION, type ValidateReviewResultOptions, type ValidationError, type ValidationIssue, type VersionEdgeKind, type VersionIndex, type VersionLockAuditMarkdownOptions, type VersionLockAuditResult, type VersionLockBootstrapOptions, type VersionLockEntry, type VersionLockFile, type VersionLockIssue, type VersionLockIssueSeverity, type VersionLockRef, type VersionLockRefreshOptions, type VersionLockRefreshResult, type VersionLockSourceRef, type VersionLockStatus, type VersionLockUpdateOptions, type VersionSourceKind, type VersionedEdge, type VersionedNode, type ViewExcludedNode, type ViewSelection, addInboxIdea, applyPreparedManagedHookBlocks, applyRestructure, applyRestructureFileSet, assemblePacket, auditBidirectionalAlignment, auditPackets, auditVersionLock, bootstrapVersionLock, buildFileSetApplyRequest, buildGraph, buildVersionIndex, candidateByteDigest, collectChangedPaths, computeCoverageBoundary, computeE2eCoverageStats, computeImpact, computeRevisionDigest, createModeForUmask, createRestructureRootBinding, createRestructureValidationCallback, diagnoseConfigDocument, diagnoseProjectConfig, digestRestructureValue, discoverAndAuditPackets, discoverTargets, doctorArtifactChain, ensureRestructureMechanismRoot, extractInformativeTerms, filterGraphByView, formatContextMarkdown, gateRestructureOperationPlan, generateE2eRegistry, getArtifactTypeMetadata, getConfigDiagnostics, getExternalEntryInfo, getTargetArtifactTypes, inspectRestructure, installManagedHookBlock, isKnowledgeAssetRelevantPath, isOfficialNamespace, isPacketTargetType, isPacketTargetTypeDynamic, isTargetArtifactType, isVersionLockIssueBlocking, listInboxIdeas, loadConfig, loadContract, loadContractCatalog, loadContractsFromDirectory, loadFoundationModule, locateSoftwareRecord, markdownRecordHeadings, matchInboxIdea, matchesConfiguredArtifactPath, nextId, normalizeE2eLegacyArtifact, normalizeSha256Digest, normalizeToCanonical, observeRestructureJournal, parseSafeFrontmatter, parseTargetSelector, parseTargetsFile, planRestructure, planningUmask, prepareManagedHookBlock, projectRestructureFileSetResult, pruneRestructureFileSet, pruneRestructureRecovery, qualifyRestructureMechanism, queryGraph, readInboxIdeasFile, recoverRestructure, recoverRestructureFileSet, refreshBidirectionalAlignmentLocks, refreshVersionLock, renderBidirectionalAlignmentAuditMarkdown, renderBidirectionalAlignmentLockMarkdown, renderCoverageBoundaryMarkdown, renderDoctorMarkdown, renderImpactMarkdown, renderInboxAddMarkdown, renderInboxListMarkdown, renderInboxMatchMarkdown, renderMermaid, renderPacketMarkdown, renderPacketPrompt, renderTraceVersionMarkdown, renderVersionLockAuditMarkdown, renderVersionLockRefreshMarkdown, replaceSoftwareHeader, resolveArtifactContext, resolveArtifactGraphCli, resolveArtifactTypeName, resolveCliTarget, resolveGitHookPath, resolveInboxFilePath, resolveMatrixEdges, resolveNodeTimeView, resolveRealRoot, restructureBoundaryFindings, runCheckProfessional, runReadProof, scanArtifacts, traceVersion, uninstallManagedHookBlock, updateVersionLock, validateContractAgainstSchema, validateExecutableTraceability, validateGraph, validateNamespaceAuthority, validatePacket, validatePacketMarkdown, validatePacketPrompt, validatePolicyCompatibility, validateReviewResult, validateScenarioPrdLinkIndex, validateScenarioPrdLinks, verifyDigest, verifyMechanismResult, versionLockIssueSeverity, writeGraphCache };
+export { ALL_COMPLETENESS_DIMENSIONS, ALWAYS_PRESENT_ITEMS as ALWAYS_PRESENT, type AddInboxIdeaOptions, type AddInboxIdeaResult, type AlignmentAuditOptions, type AlignmentLockOptions, type ArtifactChainDoctorReport, type ArtifactDiffClassification, type ArtifactDiffSignals, type ArtifactEdge, type ArtifactEdgeRule, type ArtifactExtraFieldSchema, type ArtifactGraph, type ArtifactGraphCliCandidate, type ArtifactGraphCliResolution, type ArtifactGraphCliSource, type ArtifactNode, type ArtifactRelationEndpoint, type ArtifactRelationLock, type ArtifactSchema, type ArtifactTarget, type ArtifactTypeMetadata, type ArtifactTypeRole, type ArtifactTypeSchema, type AssetVersionLock, type AssetVersionLockOwner, BASELINE_CONSTRAINTS, BASELINE_CONSTRAINTS_COUNT, BASELINE_ITEMS_COUNT, type BatchDefinition, type BidirectionalAlignmentAuditResult, type BidirectionalAlignmentIssue, type BidirectionalAlignmentSeverity, type ByteRange, CONTRACTS_PACKAGE_NAME, CONTRACT_ERROR_CODES, type CanonicalIR, type ChangeTriageAction, type ChangeTriageCategory, type CheckProfessionalOptions, type CheckProfessionalResult, type CollectChangedPathsOptions, type CompletenessDimension, type ComposedProfilePack, type ConfigDiagnostic, type ConfigDocumentDiagnosis, type ContextItem, type ContextManifest, type ContextMode, type ContextOptions, type ContextTier, ContractCatalog, type ContractCatalogEntry, type ContractDefinition, ContractError, type ContractErrorCode, type ContractIdentity, ContractRegistry, type ContractRegistryEntry, type ContractSchema, type CoverageBoundaryReport, DEFAULT_INBOX_RELATIVE_PATH, DEFAULT_MAX_CHARS, DEFAULT_SCHEMA, type DeclaredVerificationReference, type DimensionCompletenessReport, type DiscoverOptions, type DownstreamSyncItem, E2E_NORMALIZER_CONFIG, type E2eCoverageStats, type E2eCoverageThresholds, type E2eRegistry, type E2eRegistryBatch, type E2eRunnerConfig, type E2eWaiver, type Evidence, type EvidenceObject, type ExecutorType, type ExplainedProfilePack, type ExternalEntryInfo, FILE_SET_RESULT_OBJECT, FOUNDATION_PACKAGE_NAME, type FileChangeTriageEntry, type FileSnapshot, type Finding, type FindingLocation, type FindingSeverity, type FindingStatus, type ForbiddenSkillRule, type FoundationModule, GRAPH_DOMAIN_CODES, GRAPH_PROVIDER_ENTRY, GRAPH_PROVIDER_ID, type GitChangeMode, type GitChangeResult, type GitHookName, type GraphDomainCode, type HookInstallResult, type ImpactEdgeRef, type ImpactMode, type ImpactNodeRef, type ImpactOptions, type ImpactReport, type ImplementationBlueprintDraft, type ImplementationPacket, type ImplementationSurfaceConfig, type InboxIdea, type InboxIdeaStatus, type InboxMatchCandidate, type InboxMatchKind, type KnowledgeAssetsConfig, type LegacyFieldMapping, type ListInboxIdeasOptions, type ListInboxIdeasResult, type LoadContractOptions, MIN_PROMPT_CHARS, type ManagedHookBlockOptions, type MatchInboxIdeaOptions, type MatchInboxIdeaResult, type MissingDetail, type NodeTimeView, type NormalizationResult, type NormalizedProfilePacksDeclaration, type NormalizerConfig, PORTFOLIO_ALLOCATIONS_PATH, PROFESSIONAL_CONCLUSION_OBJECT, type PacketAuditEntry, type PacketAuditSummary, type PacketCategory, type PacketItem, type PacketOmittedItem, type PacketOptions, type PacketPromptError, type PacketPromptOptions, type PacketTarget, type PacketTargetType, type PacketValidationIssue, type PacketValidationResult, type PartialSupersedeAnnotation, type PolicyCompatibilityResult, type PortfolioAllocationCheckDetail, type PortfolioAllocationEntry, type PortfolioAllocationItem, type PortfolioAllocationsFile, type PortfolioDisposition, type PortfolioItemEvaluation, type PortfolioSatisfactionStatus, type PreparedManagedHookBlock, type Producer, type ProfessionalConclusion, type ProfileAllowedEdge, type ProfileArtifactNode, type ProfileConditionalNode, type ProfileExitGate, type ProfileMatchResult, type ProfilePack, ProfilePackError, type ProfilePackErrorCode, ProfilePackRegistry, type ProfileSelectionSignal, type ProfileSelectionSignalObject, type ProfileSkillBindings, type ProfileTierDefinition, type ProfileWizardAnswers, type ProjectConfigDiagnosis, type ProjectPolicy, type ProjectProfileCheckReport, type PromptValidationIssue, type PromptValidationResult, type ProofReadResult, type ProofReadStatus, type QueryOptions, RESTRUCTURE_MAX_OPERATIONS, RESTRUCTURE_MAX_TOTAL_BYTES, RESTRUCTURE_PLAN_SCHEMA_VERSION, RESTRUCTURE_QUALIFIED_ARCH, RESTRUCTURE_QUALIFIED_FILESYSTEM, RESTRUCTURE_QUALIFIED_PLATFORM, RESTRUCTURE_RECOVERY_JOURNAL_REL_PATH, RESTRUCTURE_RECOVERY_REL_PATH, RESTRUCTURE_RECOVERY_ROOT_MODE, RESTRUCTURE_VALIDATION_TIMEOUT_MS, type ReadProofOptions, type RecordBoundaryResult, type RefreshBidirectionalAlignmentResult, type RelationSemanticsSpec, type RepairData, type RepairValidation, type RepositoryChangeTriageOptions, type RepositoryChangeTriageReport, type ResolveArtifactGraphCliOptions, type RestructureApplyInput, type RestructureBoundaryLimits, type RestructureCandidate, type RestructureFileSetApplyOptions, type RestructureFinding, type RestructureInspection, type RestructureMaintenanceOptions, type RestructureMapping, type RestructureMechanismProjection, type RestructureMechanismQualification, type RestructureMechanismRootOptions, type RestructureOperationBoundary, type RestructurePlan, type RestructurePlanDocument, type RestructurePlanOperation, type RestructurePruneInput, type RestructureRecoveryInput, type RestructureRequest, type RestructureResult, type RestructureValidationCallback, type ReviewData, type ReviewDecision, type ReviewMetrics, type ReviewOrderStep, type ReviewResult, type ReviewStatus, type RiskChecklistItem, SPECIALIZED_PARSER_TYPES, type ScanArtifactsOptions, type SchemaValidationResult, type SkillBindingRef, type SkillBindingSurface, TARGET_ARTIFACT_TYPES, type TargetArtifactType, type TimeBucket, type TimeView, type TraceVersionResult, UPSTREAM_BINDINGS_PATH, type UninstallManagedHookBlockOptions, type UpstreamBindingEntry, type UpstreamBindingsFile, VALID_PACKET_TARGET_TYPES, VERSION_INDEX_SCHEMA_VERSION, VERSION_LOCK_PATH, VERSION_LOCK_SCHEMA_VERSION, type ValidateReviewResultOptions, type ValidationError, type ValidationIssue, type VersionEdgeKind, type VersionIndex, type VersionLockAuditMarkdownOptions, type VersionLockAuditResult, type VersionLockBootstrapOptions, type VersionLockEntry, type VersionLockFile, type VersionLockIssue, type VersionLockIssueSeverity, type VersionLockRef, type VersionLockRefreshOptions, type VersionLockRefreshResult, type VersionLockSourceRef, type VersionLockStatus, type VersionLockUpdateOptions, type VersionSourceKind, type VersionedEdge, type VersionedNode, type ViewExcludedNode, type ViewSelection, addInboxIdea, applyPreparedManagedHookBlocks, applyRestructure, applyRestructureFileSet, assemblePacket, auditBidirectionalAlignment, auditPackets, auditVersionLock, bootstrapVersionLock, buildFileSetApplyRequest, buildGraph, buildVersionIndex, candidateByteDigest, checkProfileDimensionCompleteness, checkProjectProfilePacks, classifyArtifactDiff, collectChangedPaths, composeProfilePacks, computeCoverageBoundary, computeE2eCoverageStats, computeImpact, computeRevisionDigest, createModeForUmask, createProfilePackRegistry, createRestructureRootBinding, createRestructureValidationCallback, diagnoseConfigDocument, diagnoseProjectConfig, digestRestructureValue, discoverAndAuditPackets, discoverTargets, doctorArtifactChain, ensureRestructureMechanismRoot, explainProfilePack, extractInformativeTerms, filterGraphByView, formatContextMarkdown, gateRestructureOperationPlan, generateE2eRegistry, getArtifactTypeMetadata, getConfigDiagnostics, getDefaultProfilePackRegistry, getExternalEntryInfo, getProfilePack, getTargetArtifactTypes, inspectRestructure, installManagedHookBlock, isKnowledgeAssetRelevantPath, isOfficialNamespace, isPacketTargetType, isPacketTargetTypeDynamic, isTargetArtifactType, isVersionLockIssueBlocking, listBuiltInProfilePacks, listInboxIdeas, loadConfig, loadContract, loadContractCatalog, loadContractsFromDirectory, loadFoundationModule, loadProfilePackFromFile, locateSoftwareRecord, markdownRecordHeadings, matchConfiguredArtifactTypes, matchInboxIdea, matchProfilePacksByAnswers, matchesConfiguredArtifactPath, nextId, normalizeE2eLegacyArtifact, normalizeProfilePacksDeclaration, normalizeSha256Digest, normalizeToCanonical, observeRestructureJournal, parseProfilePackSpec, parseSafeFrontmatter, parseTargetSelector, parseTargetsFile, planRestructure, planningUmask, prepareManagedHookBlock, projectRestructureFileSetResult, pruneRestructureFileSet, pruneRestructureRecovery, qualifyRestructureMechanism, queryGraph, readInboxIdeasFile, recoverRestructure, recoverRestructureFileSet, refreshBidirectionalAlignmentLocks, refreshVersionLock, registerProfilePack, renderBidirectionalAlignmentAuditMarkdown, renderBidirectionalAlignmentLockMarkdown, renderCoverageBoundaryMarkdown, renderDoctorMarkdown, renderImpactMarkdown, renderInboxAddMarkdown, renderInboxListMarkdown, renderInboxMatchMarkdown, renderMermaid, renderPacketMarkdown, renderPacketPrompt, renderProfileCheckMarkdown, renderProfileComposeMarkdown, renderProfileExplainMarkdown, renderProfileListMarkdown, renderRepositoryChangeTriageMarkdown, renderTraceVersionMarkdown, renderVersionLockAuditMarkdown, renderVersionLockRefreshMarkdown, replaceSoftwareHeader, resolveArtifactContext, resolveArtifactGraphCli, resolveArtifactTypeName, resolveCliTarget, resolveGitHookPath, resolveInboxFilePath, resolveMatrixEdges, resolveNodeTimeView, resolveRealRoot, restructureBoundaryFindings, runCheckProfessional, runReadProof, scanArtifacts, traceVersion, triageRepositoryChanges, uninstallManagedHookBlock, updateVersionLock, validateContractAgainstSchema, validateExecutableTraceability, validateGraph, validateNamespaceAuthority, validatePacket, validatePacketMarkdown, validatePacketPrompt, validatePolicyCompatibility, validateProfilePack, validateReviewResult, validateScenarioPrdLinkIndex, validateScenarioPrdLinks, verifyDigest, verifyMechanismResult, versionLockIssueSeverity, writeGraphCache };

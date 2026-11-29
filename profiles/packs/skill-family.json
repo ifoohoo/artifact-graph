@@ -1,0 +1,217 @@
+{
+  "schemaVersion": "1.0",
+  "id": "skill-family",
+  "version": "1.0.0",
+  "title": "技能与技能族工程画像包",
+  "summary": "面向单技能（L1 轻量档）与多宿主技能族（L2 标准档）的制品治理画像；技能测试与技能族自身端到端测试唯一绑定 skill-family-test，绝不误绑 Web 专用的 e2e-test。",
+  "defaultTier": "L2",
+  "selectionSignals": [
+    {
+      "id": "single-skill-lightweight",
+      "label": "只做一个独立技能或轻量脚本工具，希望最少文档与首尾两次人工确认",
+      "keywords": ["单技能", "轻量技能", "SKILL.md", "单文件技能", "快速试做", "L1"],
+      "recommendedTier": "L1",
+      "weight": 1.2
+    },
+    {
+      "id": "multi-host-skill-family",
+      "label": "面向多宿主（Codex / Claude Code / Antigravity）的技能族插件或长期演进项目",
+      "keywords": ["技能族", "skill-family", "多宿主", "插件", "skill-plugin", "adapters", "skills-src", "L2"],
+      "recommendedTier": "L2",
+      "weight": 1.5
+    }
+  ],
+  "tiers": {
+    "L1": {
+      "title": "轻量单技能档（L1）",
+      "summary": "4 个核心节点串联需求到技能验证，仅需首尾两次人工确认，适合独立单技能快速交付。",
+      "includedNodes": ["requirement", "scenario", "agent_skill", "skill_test_plan"],
+      "manualConfirmations": [
+        "首轮确认：需求条目与核心场景边界",
+        "终轮确认：技能实现与测试方案验收"
+      ],
+      "exitGates": ["gate-validate", "gate-skill-test"]
+    },
+    "L2": {
+      "title": "标准多宿主技能族档（L2）",
+      "summary": "从 L1 原位无损升档，补齐用户故事、领域对象模型、功能特性与设计规格，满足四维完备度与多宿主投影校验。",
+      "extendsTier": "L1",
+      "includedNodes": [
+        "requirement",
+        "user_story",
+        "domain_model",
+        "feature",
+        "scenario",
+        "design",
+        "agent_skill",
+        "skill_test_plan"
+      ],
+      "conditionalNodes": [
+        {
+          "type": "hook_policy",
+          "condition": "项目声明生命周期钩子或门禁策略时启用"
+        },
+        {
+          "type": "prompt_packet",
+          "condition": "项目包含独立提示包或上下文组装模板时启用"
+        }
+      ],
+      "exitGates": ["gate-validate", "gate-version-lock", "gate-skill-test", "gate-release"]
+    }
+  },
+  "artifactNodes": [
+    {
+      "type": "requirement",
+      "displayName": "需求条目",
+      "dimension": "value",
+      "required": true,
+      "description": "记录为什么要做以及解决什么用户问题。",
+      "defaultPaths": ["artifacts/requirements/**/*.md"]
+    },
+    {
+      "type": "user_story",
+      "displayName": "用户故事",
+      "dimension": "value",
+      "required": false,
+      "description": "L2 升档扩展：描述角色、行动与业务价值。",
+      "defaultPaths": ["artifacts/user-stories/**/*.md"]
+    },
+    {
+      "type": "domain_model",
+      "displayName": "领域对象模型",
+      "dimension": "ontology",
+      "required": false,
+      "description": "L2 升档扩展：界定技能族核心实体、边界与术语词汇表。",
+      "defaultPaths": ["artifacts/domain/**/*.md", "artifacts/entities/**/*.md"]
+    },
+    {
+      "type": "feature",
+      "displayName": "功能特性",
+      "dimension": "value",
+      "required": false,
+      "description": "L2 升档扩展：拆解可验收的功能切片与验收标准。",
+      "defaultPaths": ["artifacts/prd/features/**/*.md"]
+    },
+    {
+      "type": "scenario",
+      "displayName": "核心场景",
+      "dimension": "epistemology",
+      "required": true,
+      "description": "以 Given/When/Then 约定可验证的技能交互场景。",
+      "defaultPaths": ["artifacts/scenarios/**/*.md"]
+    },
+    {
+      "type": "design",
+      "displayName": "设计规格",
+      "dimension": "methodology",
+      "required": false,
+      "description": "L2 升档扩展：记录架构边界、模块设计及关键取舍。",
+      "defaultPaths": ["artifacts/design/**/*.md"]
+    },
+    {
+      "type": "agent_skill",
+      "displayName": "技能实现",
+      "dimension": "methodology",
+      "required": true,
+      "description": "技能真源指令（SKILL.md）与配套确定性脚本。",
+      "defaultPaths": ["skills/**/SKILL.md", "skills-src/**/SKILL.md"]
+    },
+    {
+      "type": "skill_test_plan",
+      "displayName": "技能测试方案",
+      "dimension": "epistemology",
+      "required": true,
+      "description": "由 skill-family-test 驱动的技能能力测试方案与技能级 E2E 核验。",
+      "defaultPaths": ["artifacts/tests/skill-test-plan/**/*.md"]
+    },
+    {
+      "type": "hook_policy",
+      "displayName": "钩子与门禁策略",
+      "dimension": "methodology",
+      "required": false,
+      "description": "条件节点：声明生命周期钩子或提交门禁策略。",
+      "defaultPaths": ["artifacts/policies/**/*.md"]
+    },
+    {
+      "type": "prompt_packet",
+      "displayName": "提示包与上下文模板",
+      "dimension": "ontology",
+      "required": false,
+      "description": "条件节点：声明独立提示包或上下文组装模板。",
+      "defaultPaths": ["artifacts/packets/**/*.md"]
+    }
+  ],
+  "allowedEdges": [
+    { "from": "user_story", "to": "requirement", "kind": "references", "description": "用户故事承接需求条目" },
+    { "from": "feature", "to": "requirement", "kind": "references", "description": "功能特性追溯原始需求" },
+    { "from": "feature", "to": "scenario", "kind": "covers", "description": "功能特性覆盖验收场景" },
+    { "from": "feature", "to": "design", "kind": "references", "description": "功能特性关联设计规格" },
+    { "from": "scenario", "to": "requirement", "kind": "references", "description": "L1 轻量路径直接从场景回溯需求" },
+    { "from": "scenario", "to": "feature", "kind": "references", "description": "场景验证对应功能特性" },
+    { "from": "design", "to": "feature", "kind": "references", "description": "设计规格实现功能特性" },
+    { "from": "design", "to": "domain_model", "kind": "references", "description": "设计规格遵循领域对象模型" },
+    { "from": "agent_skill", "to": "scenario", "kind": "implements", "description": "技能实现交付场景行为" },
+    { "from": "agent_skill", "to": "design", "kind": "implements", "description": "技能实现遵循设计规格" },
+    { "from": "skill_test_plan", "to": "scenario", "kind": "verifies", "description": "技能测试方案核验场景与技能级 E2E" },
+    { "from": "skill_test_plan", "to": "agent_skill", "kind": "verifies", "description": "技能测试方案覆盖目标技能" }
+  ],
+  "skillBindings": {
+    "generate": [
+      { "skillFamily": "artifact-chain-assistant", "entry": "artifact-chain-requirements", "surface": "skill-family", "purpose": "需求收集与台账管理" },
+      { "skillFamily": "artifact-user-story", "entry": "user-story", "surface": "skill-family", "purpose": "编写自然中文用户故事" },
+      { "skillFamily": "artifact-chain-assistant", "entry": "prd-feature", "surface": "skill-family", "purpose": "生成功能特性文档" },
+      { "skillFamily": "artifact-chain-assistant", "entry": "scenario-script", "surface": "skill-family", "purpose": "编写场景剧本" },
+      { "skillFamily": "artifact-chain-assistant", "entry": "artifact-generate", "surface": "skill-family", "purpose": "按模板生成设计或技能制品" }
+    ],
+    "deterministicCheck": [
+      { "skillFamily": "artifact-graph", "entry": "artifact-graph validate", "surface": "skill-family", "purpose": "校验图结构与关系闭合" },
+      { "skillFamily": "artifact-graph", "entry": "artifact-graph version-lock audit", "surface": "skill-family", "purpose": "校验版本锁与代码追溯锁" }
+    ],
+    "independentReview": [
+      { "skillFamily": "artifact-chain-assistant", "entry": "artifact-review", "surface": "skill-family", "purpose": "独立审阅需求、场景与设计语义" },
+      { "skillFamily": "skill-family-audit", "entry": "skill-family-audit-conformance-audit", "surface": "skill-family", "purpose": "核查技能族规范符合性" }
+    ],
+    "test": [
+      { "skillFamily": "skill-family-test", "entry": "skill-family-test-plan", "surface": "skill-family", "purpose": "制定技能测试与技能 E2E 方案（绝不绑定 Web e2e-test）" },
+      { "skillFamily": "skill-family-test", "entry": "skill-family-test-run", "surface": "skill-family", "purpose": "执行技能测试与结果核收" }
+    ],
+    "release": [
+      { "skillFamily": "release-skill", "entry": "release-prepare", "surface": "skill-family", "purpose": "冻结发布计划并运行发布前门禁" },
+      { "skillFamily": "release-skill", "entry": "release-publish", "surface": "skill-family", "purpose": "发布技能族包与市场条目" },
+      { "skillFamily": "release-skill", "entry": "release-verify", "surface": "skill-family", "purpose": "隔离安装与消费者验证" }
+    ]
+  },
+  "forbiddenSkills": [
+    {
+      "skillFamily": "e2e-test",
+      "surface": "skill-family",
+      "reason": "纯技能或技能族表面禁止绑定 Web 专用的 e2e-test，技能测试与技能 E2E 唯一归属 skill-family-test。"
+    }
+  ],
+  "exitGates": [
+    {
+      "id": "gate-validate",
+      "title": "图结构确定性校验",
+      "check": "artifact-graph validate --format json",
+      "blocking": true
+    },
+    {
+      "id": "gate-version-lock",
+      "title": "版本锁新鲜度校验",
+      "check": "artifact-graph version-lock audit --format json",
+      "blocking": true
+    },
+    {
+      "id": "gate-skill-test",
+      "title": "技能族测试方案与结果核收",
+      "check": "skill-family-test-run",
+      "blocking": true
+    },
+    {
+      "id": "gate-release",
+      "title": "技能族发布前验证",
+      "check": "release-assess",
+      "blocking": false
+    }
+  ]
+}

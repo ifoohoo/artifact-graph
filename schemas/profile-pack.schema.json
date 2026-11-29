@@ -1,0 +1,320 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://artifact-graph.dev/schemas/profile-pack/v1.0.schema.json",
+  "title": "Artifact Graph Profile Pack",
+  "description": "可插拔领域画像包（Profile Pack）契约 v1.0：声明领域分档/子形态、制品节点与四维完备度映射、合法有向边、全生命周期技能族绑定与退出门禁。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "version",
+    "title",
+    "summary",
+    "selectionSignals",
+    "tiers",
+    "artifactNodes",
+    "allowedEdges",
+    "skillBindings",
+    "exitGates"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "defaultTier": {
+      "type": "string",
+      "minLength": 1
+    },
+    "selectionSignals": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/selectionSignal"
+      }
+    },
+    "tiers": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "$ref": "#/$defs/tierDefinition"
+      }
+    },
+    "artifactNodes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/artifactNode"
+      }
+    },
+    "allowedEdges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/allowedEdge"
+      }
+    },
+    "skillBindings": {
+      "$ref": "#/$defs/skillBindings"
+    },
+    "forbiddenSkills": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/forbiddenSkillRule"
+      }
+    },
+    "exitGates": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/exitGate"
+      }
+    }
+  },
+  "$defs": {
+    "completenessDimension": {
+      "type": "string",
+      "enum": ["value", "ontology", "epistemology", "methodology"]
+    },
+    "selectionSignal": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "label", "keywords"],
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "label": { "type": "string", "minLength": 1 },
+            "keywords": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "recommendedTier": { "type": "string", "minLength": 1 },
+            "weight": { "type": "number", "minimum": 0 }
+          }
+        }
+      ]
+    },
+    "tierDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "summary", "includedNodes"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string", "minLength": 1 },
+        "extendsTier": { "type": "string", "minLength": 1 },
+        "extendsPack": { "type": "string", "minLength": 1 },
+        "includedNodes": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "manualConfirmations": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "conditionalNodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "condition"],
+            "properties": {
+              "type": { "type": "string", "minLength": 1 },
+              "condition": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "skillBindings": {
+          "$ref": "#/$defs/partialSkillBindings"
+        },
+        "exitGates": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "artifactNode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "displayName", "dimension", "required"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dimension": {
+          "$ref": "#/$defs/completenessDimension"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "format": {
+          "type": "string",
+          "enum": ["markdown", "json", "yaml"]
+        },
+        "idField": {
+          "type": "string",
+          "minLength": 1
+        },
+        "idPatterns": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "defaultPaths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "allowedEdge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to", "kind"],
+      "properties": {
+        "from": { "type": "string", "minLength": 1 },
+        "to": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" }
+      }
+    },
+    "skillBindingRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["skillFamily", "entry"],
+      "properties": {
+        "skillFamily": { "type": "string", "minLength": 1 },
+        "entry": { "type": "string", "minLength": 1 },
+        "surface": {
+          "type": "string",
+          "enum": ["skill", "skill-family", "web-ui", "api", "cli", "desktop", "portfolio", "general"]
+        },
+        "condition": { "type": "string", "minLength": 1 },
+        "purpose": { "type": "string", "minLength": 1 }
+      }
+    },
+    "skillBindings": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "generate",
+        "deterministicCheck",
+        "independentReview",
+        "test",
+        "release"
+      ],
+      "properties": {
+        "generate": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "deterministicCheck": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "independentReview": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "test": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "release": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "optionalAddons": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        }
+      }
+    },
+    "partialSkillBindings": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "generate": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "deterministicCheck": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "independentReview": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "test": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "release": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        },
+        "optionalAddons": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/skillBindingRef" }
+        }
+      }
+    },
+    "forbiddenSkillRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["skillFamily", "surface", "reason"],
+      "properties": {
+        "skillFamily": { "type": "string", "minLength": 1 },
+        "surface": {
+          "type": "string",
+          "enum": ["skill", "skill-family", "web-ui", "api", "cli", "desktop", "portfolio", "general"]
+        },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    },
+    "exitGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "check", "blocking"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "check": { "type": "string", "minLength": 1 },
+        "blocking": { "type": "boolean" }
+      }
+    }
+  }
+}

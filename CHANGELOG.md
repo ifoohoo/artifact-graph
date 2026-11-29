@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 1.3.0
+
+### Added
+
+- Added pluggable domain profile pack management (`artifact-graph profile`) covering `skill-family` (with L1→L2 maturity progression and `skill-family-test` binding), `software-engineering` (Web, API, CLI, and desktop shapes with `e2e-test` integration), and `portfolio-governance`, supporting deterministic multi-profile composition with conflict detection.
+- Added read-only semantic change triage (`artifact-graph triage` and `artifact-graph impact --triage`) to distinguish non-semantic editorial/formatting polish (eligible to skip full downstream re-review) from substantive rule, contract, or constraint changes that require downstream synchronization.
+- Added first-class `user_story` graph node and edge configuration support for end-to-end story-to-scenario traceability.
+
+### Changed
+
+- Synchronized release coordinates in lockstep with `artifact-chain-assistant` 1.3.0.
+
 ## 1.2.4
 
 ### Changed

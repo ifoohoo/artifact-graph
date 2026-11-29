@@ -1,0 +1,154 @@
+{
+  "schemaVersion": "1.0",
+  "id": "portfolio-governance",
+  "version": "1.0.0",
+  "title": "跨仓组合治理画像包",
+  "summary": "面向规划中心、多仓协同与平台治理的制品链画像：从高阶诉求出发，经过独立业务对象模型与跨仓分配（portfolio-allocations / upstream-bindings），形成可自举核验的双向追踪矩阵。",
+  "defaultTier": "standard",
+  "selectionSignals": [
+    {
+      "id": "multi-repo-portfolio",
+      "label": "涉及多仓库统筹规划、需求跨仓拆分分配与上游回指核验",
+      "keywords": ["跨仓", "组合治理", "portfolio", "planner", "portfolio-allocations", "upstream-bindings", "多仓协同", "自举追踪"],
+      "recommendedTier": "standard",
+      "weight": 1.6
+    },
+    {
+      "id": "alignment-audit-only",
+      "label": "仅在已有规划仓或子仓上执行双向对齐与追踪矩阵核验",
+      "keywords": ["alignment-audit", "追踪矩阵", "双向对齐", "核验"],
+      "recommendedTier": "audit-only",
+      "weight": 1.1
+    }
+  ],
+  "tiers": {
+    "standard": {
+      "title": "标准跨仓治理档（standard）",
+      "summary": "完整串联高阶诉求 → 独立业务对象模型 → 跨仓分配与上游回指 → 自举追踪矩阵。",
+      "includedNodes": [
+        "requirement",
+        "domain_model",
+        "portfolio_allocation",
+        "upstream_binding",
+        "traceability_matrix"
+      ],
+      "conditionalNodes": [
+        { "type": "decision", "condition": "需要留存跨仓拆分权衡与治理裁决时启用" }
+      ],
+      "exitGates": ["gate-validate", "gate-alignment-audit", "gate-traceability-matrix"]
+    },
+    "audit-only": {
+      "title": "只读对齐审计档（audit-only）",
+      "summary": "不新增业务对象设计，仅消费既有高阶诉求、跨仓分配与追踪矩阵做双向对账。",
+      "includedNodes": [
+        "requirement",
+        "portfolio_allocation",
+        "upstream_binding",
+        "traceability_matrix"
+      ],
+      "exitGates": ["gate-alignment-audit"]
+    }
+  },
+  "artifactNodes": [
+    {
+      "type": "requirement",
+      "displayName": "高阶诉求",
+      "dimension": "value",
+      "required": true,
+      "description": "组合层顶层业务诉求与目标处置台账（allocated / deferred / merged / abandoned）。",
+      "defaultPaths": ["artifacts/requirements/**/*.md"]
+    },
+    {
+      "type": "domain_model",
+      "displayName": "独立业务对象模型",
+      "dimension": "ontology",
+      "required": true,
+      "description": "跨仓库共享的统一业务对象边界、主数据语义与归属契约。",
+      "defaultPaths": ["artifacts/domain/**/*.md", "artifacts/entities/**/*.md"]
+    },
+    {
+      "type": "portfolio_allocation",
+      "displayName": "跨仓分配清单",
+      "dimension": "methodology",
+      "required": true,
+      "description": "对应 artifacts/portfolio-allocations.json，声明高阶诉求到下游目标仓库及制品 UID 的分配映射。",
+      "defaultPaths": ["artifacts/portfolio-allocations.json"]
+    },
+    {
+      "type": "upstream_binding",
+      "displayName": "上游回指绑定",
+      "dimension": "ontology",
+      "required": true,
+      "description": "对应 artifacts/upstream-bindings.json，声明下游仓库回指规划仓的对称 SHA-256 绑定。",
+      "defaultPaths": ["artifacts/upstream-bindings.json"]
+    },
+    {
+      "type": "traceability_matrix",
+      "displayName": "自举追踪矩阵",
+      "dimension": "epistemology",
+      "required": true,
+      "description": "基于机器派生满足态汇总高阶诉求的跨仓覆盖闭环与验收证明。",
+      "defaultPaths": ["artifacts/traceability-matrix-v2.md"]
+    },
+    {
+      "type": "decision",
+      "displayName": "治理决策",
+      "dimension": "value",
+      "required": false,
+      "description": "记录跨仓归属裁决与架构边界决策。",
+      "defaultPaths": ["artifacts/decisions/**/*.md"]
+    }
+  ],
+  "allowedEdges": [
+    { "from": "domain_model", "to": "requirement", "kind": "references", "description": "业务对象模型承接高阶诉求" },
+    { "from": "portfolio_allocation", "to": "requirement", "kind": "references", "description": "跨仓分配关联高阶诉求" },
+    { "from": "portfolio_allocation", "to": "domain_model", "kind": "references", "description": "跨仓分配遵循业务对象边界" },
+    { "from": "upstream_binding", "to": "portfolio_allocation", "kind": "references", "description": "子仓上游回指对应分配项" },
+    { "from": "traceability_matrix", "to": "requirement", "kind": "covers", "description": "追踪矩阵汇总高阶诉求满足状态" },
+    { "from": "traceability_matrix", "to": "portfolio_allocation", "kind": "verifies", "description": "追踪矩阵核验跨仓分配闭环" },
+    { "from": "traceability_matrix", "to": "upstream_binding", "kind": "verifies", "description": "追踪矩阵核验对称回指摘要" }
+  ],
+  "skillBindings": {
+    "generate": [
+      { "skillFamily": "artifact-chain-assistant", "entry": "artifact-chain-requirements", "surface": "portfolio", "purpose": "梳理高阶诉求与处置台账" },
+      { "skillFamily": "artifact-chain-assistant", "entry": "spec-author", "surface": "portfolio", "purpose": "编制跨仓拆分与协同规格" }
+    ],
+    "deterministicCheck": [
+      { "skillFamily": "artifact-graph", "entry": "artifact-graph alignment-audit", "surface": "portfolio", "purpose": "核查 portfolio-allocations 与 upstream-bindings 对称一致性" },
+      { "skillFamily": "artifact-graph", "entry": "artifact-graph validate", "surface": "portfolio", "purpose": "校验治理图与约束" },
+      { "skillFamily": "artifact-graph", "entry": "artifact-graph version-lock audit", "surface": "portfolio", "purpose": "核查版本锁新鲜度" }
+    ],
+    "independentReview": [
+      { "skillFamily": "artifact-chain-assistant", "entry": "artifact-review", "surface": "portfolio", "purpose": "独立审阅高阶诉求、业务对象模型与分配边界" },
+      { "skillFamily": "skill-family-audit", "entry": "skill-family-audit-conformance-audit", "surface": "portfolio", "purpose": "核查跨仓技能族契约合规性" }
+    ],
+    "test": [
+      { "skillFamily": "artifact-graph", "entry": "artifact-graph alignment-audit --strict", "surface": "portfolio", "purpose": "严格校验跨仓分配与子仓回指满足态" }
+    ],
+    "release": [
+      { "skillFamily": "release-skill", "entry": "release-assess", "surface": "portfolio", "purpose": "评估组合发布就绪度" },
+      { "skillFamily": "release-skill", "entry": "release-prepare", "surface": "portfolio", "purpose": "准备发布计划" },
+      { "skillFamily": "release-skill", "entry": "release-verify", "surface": "portfolio", "purpose": "发布后全仓验真" }
+    ]
+  },
+  "exitGates": [
+    {
+      "id": "gate-validate",
+      "title": "治理图结构校验",
+      "check": "artifact-graph validate --format json",
+      "blocking": true
+    },
+    {
+      "id": "gate-alignment-audit",
+      "title": "跨仓双向对齐审计",
+      "check": "artifact-graph alignment-audit --strict --format json",
+      "blocking": true
+    },
+    {
+      "id": "gate-traceability-matrix",
+      "title": "自举追踪矩阵完整性校验",
+      "check": "artifact-graph version-lock audit --format json",
+      "blocking": true
+    }
+  ]
+}

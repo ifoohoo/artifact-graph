@@ -434,10 +434,1103 @@ var init_file_walker = __esm({
   }
 });
 
+// src/profile-pack-registry.ts
+function getCurrentModuleDir() {
+  if (typeof __dirname !== "undefined") {
+    return __dirname;
+  }
+  return (0, import_node_path2.dirname)((0, import_node_url.fileURLToPath)(import_meta.url));
+}
+function resolvePackageRoot() {
+  if (_cachedPackageRoot && (0, import_node_fs.existsSync)((0, import_node_path2.join)(_cachedPackageRoot, "profiles", "packs"))) {
+    return _cachedPackageRoot;
+  }
+  let current = getCurrentModuleDir();
+  for (let depth = 0; depth < 6; depth += 1) {
+    if ((0, import_node_fs.existsSync)((0, import_node_path2.join)(current, "profiles", "packs")) && (0, import_node_fs.existsSync)((0, import_node_path2.join)(current, "schemas", "profile-pack.schema.json"))) {
+      _cachedPackageRoot = current;
+      return current;
+    }
+    const parent = (0, import_node_path2.dirname)(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  throw new Error("Unable to locate artifact-graph package root for profile packs and schemas.");
+}
+function getProfilePackValidator() {
+  if (!_cachedProfileSchemaValidator) {
+    const schemaPath = (0, import_node_path2.join)(resolvePackageRoot(), "schemas", "profile-pack.schema.json");
+    const schema = JSON.parse((0, import_node_fs.readFileSync)(schemaPath, "utf-8"));
+    const AjvCtor = import_ajv.default;
+    const ajv = new AjvCtor({ allErrors: true, strict: false });
+    _cachedProfileSchemaValidator = ajv.compile(schema);
+  }
+  return _cachedProfileSchemaValidator;
+}
+function cloneJson(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+function parseProfilePackSpec(spec) {
+  const trimmed = spec.trim();
+  if (!trimmed) {
+    throw new ProfilePackError("PROFILE_SPEC_INVALID", "Profile pack spec cannot be empty.");
+  }
+  const parts = trimmed.split(":");
+  if (parts.length > 2 || !parts[0]?.trim() || parts.length === 2 && !parts[1]?.trim()) {
+    throw new ProfilePackError(
+      "PROFILE_SPEC_INVALID",
+      `Invalid profile pack spec "${spec}": expected "<packId>" or "<packId>:<tier>".`,
+      { spec }
+    );
+  }
+  return parts.length === 2 ? { packId: parts[0].trim(), tier: parts[1].trim() } : { packId: parts[0].trim() };
+}
+function validateProfilePack(pack) {
+  const validate = getProfilePackValidator();
+  const valid = validate(pack);
+  const errors = [];
+  if (!valid) {
+    for (const err of validate.errors ?? []) {
+      const path = err.instancePath ? err.instancePath : "(root)";
+      errors.push(`${path}: ${err.message ?? "schema validation failed"}`);
+    }
+    return { valid: false, errors };
+  }
+  const typed = pack;
+  if (typed.defaultTier !== void 0 && !Object.prototype.hasOwnProperty.call(typed.tiers, typed.defaultTier)) {
+    errors.push(`defaultTier "${typed.defaultTier}" does not exist in tiers.`);
+  }
+  const definedNodeTypes = new Set(typed.artifactNodes.map((n) => n.type));
+  if (definedNodeTypes.size !== typed.artifactNodes.length) {
+    errors.push("artifactNodes contains duplicate node type names.");
+  }
+  for (const node of typed.artifactNodes) {
+    for (const pat of node.idPatterns ?? []) {
+      try {
+        new RegExp(pat);
+      } catch (err) {
+        errors.push(`artifactNodes[${node.type}].idPatterns contains invalid regex "${pat}": ${err.message}`);
+      }
+    }
+  }
+  const definedGateIds = new Set(typed.exitGates.map((g) => g.id));
+  for (const [tierId, tierDef] of Object.entries(typed.tiers)) {
+    for (const nodeType of tierDef.includedNodes) {
+      if (!definedNodeTypes.has(nodeType)) {
+        errors.push(`tiers.${tierId}.includedNodes references undefined node type "${nodeType}".`);
+      }
+    }
+    for (const cond of tierDef.conditionalNodes ?? []) {
+      if (!definedNodeTypes.has(cond.type)) {
+        errors.push(`tiers.${tierId}.conditionalNodes references undefined node type "${cond.type}".`);
+      }
+    }
+    for (const gateId of tierDef.exitGates ?? []) {
+      if (!definedGateIds.has(gateId)) {
+        errors.push(`tiers.${tierId}.exitGates references undefined exitGate "${gateId}".`);
+      }
+    }
+    if (tierDef.extendsTier && !Object.prototype.hasOwnProperty.call(typed.tiers, tierDef.extendsTier)) {
+      errors.push(`tiers.${tierId}.extendsTier references unknown tier "${tierDef.extendsTier}".`);
+    }
+  }
+  for (const tierId of Object.keys(typed.tiers)) {
+    const visited = /* @__PURE__ */ new Set();
+    let cursor = tierId;
+    while (cursor) {
+      if (visited.has(cursor)) {
+        errors.push(`Circular extendsTier inheritance detected involving "${cursor}".`);
+        break;
+      }
+      visited.add(cursor);
+      cursor = typed.tiers[cursor]?.extendsTier;
+    }
+  }
+  const forbidden = typed.forbiddenSkills ?? [];
+  if (forbidden.length > 0) {
+    const checkBindings = (bindings, scope) => {
+      if (!bindings) return;
+      for (const phase of ["generate", "deterministicCheck", "independentReview", "test", "release", "optionalAddons"]) {
+        for (const ref of bindings[phase] ?? []) {
+          for (const rule of forbidden) {
+            if (ref.skillFamily === rule.skillFamily && (ref.surface ?? "general") === rule.surface) {
+              errors.push(`${scope}.${phase} binds forbidden skill "${ref.skillFamily}" on surface "${rule.surface}": ${rule.reason}`);
+            }
+          }
+        }
+      }
+    };
+    checkBindings(typed.skillBindings, "skillBindings");
+    for (const [tierId, tierDef] of Object.entries(typed.tiers)) {
+      checkBindings(tierDef.skillBindings, `tiers.${tierId}.skillBindings`);
+    }
+  }
+  return { valid: errors.length === 0, errors };
+}
+function emptySkillBindings() {
+  return {
+    generate: [],
+    deterministicCheck: [],
+    independentReview: [],
+    test: [],
+    release: [],
+    optionalAddons: []
+  };
+}
+function mergeSkillBindingArrays(target, incoming) {
+  if (!incoming) return;
+  const seen = new Set(target.map((item) => `${item.skillFamily}::${item.entry}::${item.surface ?? "general"}`));
+  for (const item of incoming) {
+    const key = `${item.skillFamily}::${item.entry}::${item.surface ?? "general"}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      target.push(cloneJson(item));
+    }
+  }
+}
+function mergeSkillBindingsInto(target, source) {
+  if (!source) return;
+  mergeSkillBindingArrays(target.generate, source.generate);
+  mergeSkillBindingArrays(target.deterministicCheck, source.deterministicCheck);
+  mergeSkillBindingArrays(target.independentReview, source.independentReview);
+  mergeSkillBindingArrays(target.test, source.test);
+  mergeSkillBindingArrays(target.release, source.release);
+  if (source.optionalAddons) {
+    if (!target.optionalAddons) target.optionalAddons = [];
+    mergeSkillBindingArrays(target.optionalAddons, source.optionalAddons);
+  }
+}
+function buildSurfaceTestRouting(testBindings) {
+  const routing = {};
+  for (const binding of testBindings) {
+    const surface = binding.surface ?? "general";
+    if (!routing[surface]) {
+      routing[surface] = [];
+    }
+    routing[surface].push(cloneJson(binding));
+  }
+  return routing;
+}
+function checkProfileDimensionCompleteness(target, options = {}) {
+  let nodes;
+  if ("specs" in target) {
+    nodes = target.artifactNodes;
+  } else if ("inheritanceChain" in target) {
+    nodes = target.artifactNodes;
+  } else {
+    if (options.tier) {
+      const tierDef = target.tiers[options.tier];
+      if (!tierDef) {
+        throw new ProfilePackError(
+          "PROFILE_TIER_NOT_FOUND",
+          `Tier "${options.tier}" does not exist in profile pack "${target.id}".`,
+          { packId: target.id, tier: options.tier }
+        );
+      }
+      const allowed = new Set(tierDef.includedNodes);
+      let parentTier = tierDef.extendsTier;
+      const seenTiers = /* @__PURE__ */ new Set([options.tier]);
+      while (parentTier) {
+        if (seenTiers.has(parentTier)) {
+          throw new ProfilePackError(
+            "PROFILE_INHERITANCE_CYCLE",
+            `Circular tier inheritance detected in pack "${target.id}" at tier "${parentTier}".`
+          );
+        }
+        seenTiers.add(parentTier);
+        const parentDef = target.tiers[parentTier];
+        if (!parentDef) break;
+        for (const n of parentDef.includedNodes) allowed.add(n);
+        parentTier = parentDef.extendsTier;
+      }
+      nodes = target.artifactNodes.filter((node) => allowed.has(node.type));
+    } else {
+      nodes = target.artifactNodes;
+    }
+  }
+  const byDimension = {
+    value: [],
+    ontology: [],
+    epistemology: [],
+    methodology: []
+  };
+  for (const node of nodes) {
+    byDimension[node.dimension].push(cloneJson(node));
+  }
+  const coveredDimensions = ALL_COMPLETENESS_DIMENSIONS.filter((dim) => byDimension[dim].length > 0);
+  const missingDimensions = ALL_COMPLETENESS_DIMENSIONS.filter((dim) => byDimension[dim].length === 0);
+  const warnings = missingDimensions.map((dim) => {
+    const labelMap = {
+      value: "\u4EF7\u503C\u7EF4\u5EA6\uFF08value\uFF1A\u4E3A\u4EC0\u4E48\u505A/\u8BC9\u6C42/\u529F\u80FD\u4EF7\u503C\uFF09",
+      ontology: "\u672C\u4F53\u7EF4\u5EA6\uFF08ontology\uFF1A\u4E1A\u52A1\u5BF9\u8C61/\u9886\u57DF\u8FB9\u754C/\u5951\u7EA6\uFF09",
+      epistemology: "\u8BA4\u8BC6\u8BBA\u7EF4\u5EA6\uFF08epistemology\uFF1A\u573A\u666F\u5224\u636E/\u6D4B\u8BD5\u9A8C\u8BC1/\u8FFD\u8E2A\u77E9\u9635\uFF09",
+      methodology: "\u65B9\u6CD5\u8BBA\u7EF4\u5EA6\uFF08methodology\uFF1A\u8BBE\u8BA1\u89C4\u683C/\u5B9E\u73B0\u8DEF\u5F84/\u5206\u914D\u6E05\u5355\uFF09"
+    };
+    return `\u7F3A\u5C11 ${labelMap[dim]} \u5236\u54C1\u8282\u70B9\u3002`;
+  });
+  return {
+    complete: missingDimensions.length === 0,
+    coveredDimensions,
+    missingDimensions,
+    byDimension,
+    warnings
+  };
+}
+function createProfilePackRegistry(options = {}) {
+  return new ProfilePackRegistry(options);
+}
+function getDefaultProfilePackRegistry() {
+  if (!_defaultRegistry) {
+    _defaultRegistry = new ProfilePackRegistry();
+  }
+  return _defaultRegistry;
+}
+function listBuiltInProfilePacks() {
+  return getDefaultProfilePackRegistry().list();
+}
+function getProfilePack(id, registry = getDefaultProfilePackRegistry()) {
+  return registry.get(id);
+}
+function registerProfilePack(pack, registry = getDefaultProfilePackRegistry(), options = {}) {
+  return registry.register(pack, options);
+}
+async function loadProfilePackFromFile(filePath) {
+  const raw = JSON.parse(await (0, import_promises2.readFile)(filePath, "utf-8"));
+  const validation = validateProfilePack(raw);
+  if (!validation.valid) {
+    throw new ProfilePackError(
+      "PROFILE_SCHEMA_INVALID",
+      `Invalid profile pack file "${filePath}": ${validation.errors.join("; ")}`,
+      { filePath, errors: validation.errors }
+    );
+  }
+  return raw;
+}
+function explainProfilePack(packId, tier, registry = getDefaultProfilePackRegistry()) {
+  return registry.explain(packId, tier);
+}
+function matchProfilePacksByAnswers(answers, registry = getDefaultProfilePackRegistry()) {
+  return registry.matchByAnswers(answers);
+}
+function composeProfilePacks(packSpecs, registry = getDefaultProfilePackRegistry()) {
+  return registry.compose(packSpecs);
+}
+function normalizeProfilePacksDeclaration(value, options = {}) {
+  const specs = [];
+  const customFilePaths = [];
+  const customDirs = [];
+  const errors = [];
+  if (value === void 0) {
+    return { specs, customFilePaths, customDirs, errors };
+  }
+  const validateBuiltIn = options.validateBuiltInRefs !== false;
+  const registry = validateBuiltIn ? getDefaultProfilePackRegistry() : void 0;
+  const collectDeclaredCustomIds = (entries) => {
+    const ids = /* @__PURE__ */ new Set();
+    for (const entry of entries) {
+      if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+        const record = entry;
+        if (typeof record.path === "string" && record.path.trim() && typeof record.id === "string" && record.id.trim()) {
+          ids.add(record.id.trim());
+        }
+      }
+    }
+    return ids;
+  };
+  const pushEntry = (entry, entryPath, allowUnknownStringIds, declaredCustomIds) => {
+    if (typeof entry === "string") {
+      const trimmed = entry.trim();
+      if (!trimmed) {
+        errors.push({ path: entryPath, message: `Invalid ${entryPath}: profile pack spec must be a non-empty string.` });
+        return;
+      }
+      try {
+        const parsed = parseProfilePackSpec(trimmed);
+        if (registry && !allowUnknownStringIds && !declaredCustomIds.has(parsed.packId)) {
+          const pack = registry.get(parsed.packId);
+          if (!pack) {
+            errors.push({
+              path: entryPath,
+              message: `Unknown profile pack "${parsed.packId}" at ${entryPath}. Built-in packs: ${registry.list().map((p) => p.id).join(", ")}.`
+            });
+            return;
+          }
+          if (parsed.tier && !Object.prototype.hasOwnProperty.call(pack.tiers, parsed.tier)) {
+            errors.push({
+              path: entryPath,
+              message: `Unknown tier "${parsed.tier}" for profile pack "${parsed.packId}" at ${entryPath}. Available tiers: ${Object.keys(pack.tiers).join(", ")}.`
+            });
+            return;
+          }
+        }
+        specs.push(trimmed);
+      } catch (err) {
+        errors.push({ path: entryPath, message: err.message });
+      }
+      return;
+    }
+    if (typeof entry === "object" && entry !== null && !Array.isArray(entry)) {
+      const record = entry;
+      const id = record.id;
+      const tier = record.tier;
+      const packPath = record.path;
+      if (typeof id !== "string" || !id.trim()) {
+        errors.push({ path: `${entryPath}.id`, message: `Invalid ${entryPath}.id: must be a non-empty string.` });
+        return;
+      }
+      if (tier !== void 0 && (typeof tier !== "string" || !tier.trim())) {
+        errors.push({ path: `${entryPath}.tier`, message: `Invalid ${entryPath}.tier: must be a non-empty string.` });
+        return;
+      }
+      if (packPath !== void 0) {
+        if (typeof packPath !== "string" || !packPath.trim()) {
+          errors.push({ path: `${entryPath}.path`, message: `Invalid ${entryPath}.path: must be a non-empty relative path.` });
+          return;
+        }
+        const normalizedPath = packPath.trim().replace(/\\/g, "/");
+        if ((0, import_node_path2.isAbsolute)(normalizedPath) || normalizedPath.split("/").includes("..")) {
+          errors.push({ path: `${entryPath}.path`, message: `Invalid ${entryPath}.path "${packPath}": must stay inside project root.` });
+          return;
+        }
+        customFilePaths.push(normalizedPath);
+      } else if (registry && !allowUnknownStringIds && !declaredCustomIds.has(id.trim())) {
+        const pack = registry.get(id.trim());
+        if (!pack) {
+          errors.push({
+            path: `${entryPath}.id`,
+            message: `Unknown profile pack "${id.trim()}" at ${entryPath}.id without a custom path.`
+          });
+          return;
+        }
+        if (typeof tier === "string" && !Object.prototype.hasOwnProperty.call(pack.tiers, tier.trim())) {
+          errors.push({
+            path: `${entryPath}.tier`,
+            message: `Unknown tier "${tier.trim()}" for profile pack "${id.trim()}" at ${entryPath}.tier.`
+          });
+          return;
+        }
+      }
+      specs.push(typeof tier === "string" ? `${id.trim()}:${tier.trim()}` : id.trim());
+      return;
+    }
+    errors.push({
+      path: entryPath,
+      message: `Invalid ${entryPath}: expected string spec or { id, tier?, path? } object.`
+    });
+  };
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      errors.push({ path: "profilePacks", message: "Invalid profilePacks: array must not be empty when declared." });
+      return { specs, customFilePaths, customDirs, errors };
+    }
+    const declaredCustomIds = collectDeclaredCustomIds(value);
+    value.forEach((entry, index) => pushEntry(entry, `profilePacks.${index}`, false, declaredCustomIds));
+    return { specs, customFilePaths, customDirs, errors };
+  }
+  if (typeof value === "object" && value !== null) {
+    const record = value;
+    const hasCustomPathsOrDirs = Array.isArray(record.customPaths) || Array.isArray(record.customDirs);
+    for (const dirField of ["customPaths", "customDirs"]) {
+      const rawDirs = record[dirField];
+      if (rawDirs !== void 0) {
+        if (!Array.isArray(rawDirs) || rawDirs.some((item) => typeof item !== "string" || !item.trim())) {
+          errors.push({ path: `profilePacks.${dirField}`, message: `Invalid profilePacks.${dirField}: must be an array of non-empty strings.` });
+        } else {
+          for (const item of rawDirs) {
+            const normalized = item.trim().replace(/\\/g, "/");
+            if ((0, import_node_path2.isAbsolute)(normalized) || normalized.split("/").includes("..")) {
+              errors.push({ path: `profilePacks.${dirField}`, message: `Invalid profilePacks.${dirField} entry "${item}": must be a relative path inside project root.` });
+            } else if (dirField === "customPaths") {
+              customFilePaths.push(normalized);
+            } else {
+              customDirs.push(normalized);
+            }
+          }
+        }
+      }
+    }
+    if (record.packs === void 0) {
+      errors.push({ path: "profilePacks.packs", message: "Invalid profilePacks.packs: packs array is required when profilePacks is an object." });
+      return { specs, customFilePaths, customDirs, errors };
+    }
+    if (!Array.isArray(record.packs) || record.packs.length === 0) {
+      errors.push({ path: "profilePacks.packs", message: "Invalid profilePacks.packs: must be a non-empty array." });
+      return { specs, customFilePaths, customDirs, errors };
+    }
+    const declaredCustomIds = collectDeclaredCustomIds(record.packs);
+    record.packs.forEach((entry, index) => pushEntry(entry, `profilePacks.packs.${index}`, hasCustomPathsOrDirs, declaredCustomIds));
+    return { specs, customFilePaths, customDirs, errors };
+  }
+  errors.push({ path: "profilePacks", message: "Invalid profilePacks: must be a string array or configuration object." });
+  return { specs, customFilePaths, customDirs, errors };
+}
+async function checkProjectProfilePacks(root) {
+  const absoluteRoot = (0, import_node_path2.resolve)(root);
+  const configPath = (0, import_node_path2.join)(absoluteRoot, "artifact-graph.config.yaml");
+  const errors = [];
+  const warnings = [];
+  let rawConfig;
+  try {
+    rawConfig = await (0, import_promises2.readFile)(configPath, "utf-8");
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return {
+        schemaVersion: "1.0",
+        root: absoluteRoot,
+        configExists: false,
+        configured: false,
+        valid: false,
+        declaredSpecs: [],
+        errors: [{ code: "CONFIG_MISSING", path: "artifact-graph.config.yaml", message: `Missing config file: ${configPath}` }],
+        warnings,
+        writes: "none"
+      };
+    }
+    throw error;
+  }
+  let document;
+  try {
+    document = import_js_yaml.default.load(rawConfig) ?? {};
+  } catch (error) {
+    return {
+      schemaVersion: "1.0",
+      root: absoluteRoot,
+      configExists: true,
+      configured: false,
+      valid: false,
+      declaredSpecs: [],
+      errors: [{ code: "CONFIG_PARSE_ERROR", path: "artifact-graph.config.yaml", message: error.message }],
+      warnings,
+      writes: "none"
+    };
+  }
+  const docObj = typeof document === "object" && document !== null && !Array.isArray(document) ? document : {};
+  if (docObj.profilePacks === void 0) {
+    warnings.push({
+      code: "PROFILE_PACKS_NOT_CONFIGURED",
+      path: "profilePacks",
+      message: "artifact-graph.config.yaml \u672A\u58F0\u660E profilePacks\uFF1B\u53EF\u4F7F\u7528 `artifact-graph profile list` \u67E5\u770B\u5185\u7F6E\u9886\u57DF\u753B\u50CF\u5305\u3002"
+    });
+    return {
+      schemaVersion: "1.0",
+      root: absoluteRoot,
+      configExists: true,
+      configured: false,
+      valid: true,
+      declaredSpecs: [],
+      errors,
+      warnings,
+      writes: "none"
+    };
+  }
+  const normalized = normalizeProfilePacksDeclaration(docObj.profilePacks, { validateBuiltInRefs: false });
+  for (const errItem of normalized.errors) {
+    errors.push({ code: "PROFILE_PACK_CONFIG_INVALID", path: errItem.path, message: errItem.message });
+  }
+  const realRoot = (0, import_node_fs.existsSync)(absoluteRoot) ? (0, import_node_fs.realpathSync)(absoluteRoot) : absoluteRoot;
+  const isRealPathContained = (targetPath) => {
+    if (!(0, import_node_fs.existsSync)(targetPath)) return true;
+    const realTarget = (0, import_node_fs.realpathSync)(targetPath);
+    const rel = (0, import_node_path2.relative)(realRoot, realTarget);
+    return rel === "" || !rel.startsWith("..") && !(0, import_node_path2.isAbsolute)(rel);
+  };
+  const registry = createProfilePackRegistry({ loadBuiltIns: true });
+  for (const relPath of normalized.customFilePaths) {
+    const absPath = (0, import_node_path2.resolve)(absoluteRoot, relPath);
+    if (!isRealPathContained(absPath)) {
+      errors.push({
+        code: "PROFILE_PATH_OUTSIDE_ROOT",
+        path: relPath,
+        message: `Custom profile path "${relPath}" resolves outside project root via symlink.`
+      });
+      continue;
+    }
+    try {
+      await registry.registerFromFile(absPath, { allowOverride: true });
+    } catch (error) {
+      const code = error instanceof ProfilePackError ? error.code : "PROFILE_LOAD_ERROR";
+      errors.push({ code, path: relPath, message: error.message });
+    }
+  }
+  for (const relDir of normalized.customDirs) {
+    const absDir = (0, import_node_path2.resolve)(absoluteRoot, relDir);
+    if (!(0, import_node_fs.existsSync)(absDir)) {
+      errors.push({ code: "PROFILE_DIR_MISSING", path: relDir, message: `Custom profile directory not found: ${relDir}` });
+      continue;
+    }
+    if (!isRealPathContained(absDir)) {
+      errors.push({
+        code: "PROFILE_PATH_OUTSIDE_ROOT",
+        path: relDir,
+        message: `Custom profile directory "${relDir}" resolves outside project root via symlink.`
+      });
+      continue;
+    }
+    const files = (0, import_node_fs.readdirSync)(absDir).filter((f) => f.endsWith(".json")).sort((a, b) => a.localeCompare(b));
+    for (const file of files) {
+      const fileRel = (0, import_node_path2.join)(relDir, file);
+      const absFile = (0, import_node_path2.join)(absDir, file);
+      if (!isRealPathContained(absFile)) {
+        errors.push({
+          code: "PROFILE_PATH_OUTSIDE_ROOT",
+          path: fileRel,
+          message: `Custom profile file "${fileRel}" resolves outside project root via symlink.`
+        });
+        continue;
+      }
+      try {
+        await registry.registerFromFile(absFile, { allowOverride: true });
+      } catch (error) {
+        const code = error instanceof ProfilePackError ? error.code : "PROFILE_LOAD_ERROR";
+        errors.push({ code, path: fileRel, message: error.message });
+      }
+    }
+  }
+  let composed;
+  if (errors.length === 0 && normalized.specs.length > 0) {
+    try {
+      composed = registry.compose(normalized.specs);
+      if (!composed.completeness.complete) {
+        for (const warnMsg of composed.completeness.warnings) {
+          warnings.push({ code: "DIMENSION_INCOMPLETE", path: "profilePacks", message: warnMsg });
+        }
+      }
+    } catch (error) {
+      const code = error instanceof ProfilePackError ? error.code : "PROFILE_COMPOSE_ERROR";
+      errors.push({ code, path: "profilePacks", message: error.message });
+    }
+  }
+  return {
+    schemaVersion: "1.0",
+    root: absoluteRoot,
+    configExists: true,
+    configured: true,
+    valid: errors.length === 0,
+    declaredSpecs: normalized.specs,
+    ...composed ? { composed } : {},
+    errors,
+    warnings,
+    writes: "none"
+  };
+}
+function renderProfileListMarkdown(packs) {
+  const lines = [
+    "# Built-in & Registered Profile Packs",
+    "",
+    ...packs.flatMap((pack) => [
+      `## ${pack.id} (v${pack.version}) \u2014 ${pack.title}`,
+      `- Summary: ${pack.summary}`,
+      `- Tiers: ${Object.keys(pack.tiers).join(", ")} (default: ${pack.defaultTier ?? Object.keys(pack.tiers)[0]})`,
+      `- Artifact nodes: ${pack.artifactNodes.map((n) => `${n.type}[${n.dimension}]`).join(", ")}`,
+      ""
+    ])
+  ];
+  return `${lines.join("\n")}
+`;
+}
+function renderProfileExplainMarkdown(explained) {
+  const lines = [
+    `# Profile Pack: ${explained.packId}:${explained.tier} \u2014 ${explained.tierTitle}`,
+    "",
+    `- Version: \`${explained.version}\``,
+    `- Summary: ${explained.tierSummary}`,
+    `- Inheritance chain: ${explained.inheritanceChain.join(" -> ")}`,
+    `- 4D completeness: ${explained.completeness.complete ? "COMPLETE" : `INCOMPLETE (missing: ${explained.completeness.missingDimensions.join(", ")})`}`,
+    "",
+    "## Artifact Nodes",
+    ...explained.artifactNodes.map(
+      (n) => `- \`${n.type}\` (${n.displayName}) \u2014 dimension: \`${n.dimension}\`, required: ${n.required}`
+    ),
+    "",
+    "## Test Surface Routing",
+    ...Object.entries(explained.surfaceTestRouting).map(
+      ([surface, refs]) => `- \`${surface}\`: ${refs.map((r) => `${r.skillFamily}/${r.entry}`).join(", ")}`
+    ),
+    ""
+  ];
+  return `${lines.join("\n")}
+`;
+}
+function renderProfileComposeMarkdown(composed) {
+  const lines = [
+    "# Composed Profile Pack",
+    "",
+    `- Specs: ${composed.specs.join(" + ")}`,
+    `- 4D completeness: ${composed.completeness.complete ? "COMPLETE" : `INCOMPLETE (missing: ${composed.completeness.missingDimensions.join(", ")})`}`,
+    "",
+    "## Merged Artifact Nodes",
+    ...composed.artifactNodes.map(
+      (n) => `- \`${n.type}\` (${n.displayName}) \u2014 dimension: \`${n.dimension}\`, required: ${n.required}`
+    ),
+    "",
+    "## Test Surface Routing",
+    ...Object.entries(composed.surfaceTestRouting).map(
+      ([surface, refs]) => `- \`${surface}\`: ${refs.map((r) => `${r.skillFamily}/${r.entry}`).join(", ")}`
+    ),
+    ""
+  ];
+  return `${lines.join("\n")}
+`;
+}
+function renderProfileCheckMarkdown(report) {
+  const lines = [
+    "# Project Profile Check",
+    "",
+    `- Root: \`${report.root}\``,
+    `- Configured: ${report.configured}`,
+    `- Valid: ${report.valid}`,
+    ...report.declaredSpecs.length > 0 ? [`- Declared specs: ${report.declaredSpecs.join(", ")}`] : [],
+    "",
+    ...report.errors.length > 0 ? ["## Errors", ...report.errors.map((e) => `- [${e.code}] \`${e.path}\`: ${e.message}`), ""] : [],
+    ...report.warnings.length > 0 ? ["## Warnings", ...report.warnings.map((w) => `- [${w.code}] \`${w.path}\`: ${w.message}`), ""] : []
+  ];
+  return `${lines.join("\n")}
+`;
+}
+var import_ajv, import_js_yaml, import_node_fs, import_promises2, import_node_path2, import_node_url, import_meta, ALL_COMPLETENESS_DIMENSIONS, ProfilePackError, _cachedPackageRoot, _cachedProfileSchemaValidator, _defaultRegistry, ProfilePackRegistry;
+var init_profile_pack_registry = __esm({
+  "src/profile-pack-registry.ts"() {
+    "use strict";
+    import_ajv = __toESM(require("ajv"), 1);
+    import_js_yaml = __toESM(require("js-yaml"), 1);
+    import_node_fs = require("fs");
+    import_promises2 = require("fs/promises");
+    import_node_path2 = require("path");
+    import_node_url = require("url");
+    import_meta = {};
+    ALL_COMPLETENESS_DIMENSIONS = [
+      "value",
+      "ontology",
+      "epistemology",
+      "methodology"
+    ];
+    ProfilePackError = class extends Error {
+      constructor(code, message, details) {
+        super(message);
+        this.code = code;
+        this.details = details;
+        this.name = "ProfilePackError";
+      }
+      code;
+      details;
+    };
+    ProfilePackRegistry = class {
+      packs = /* @__PURE__ */ new Map();
+      constructor(options = {}) {
+        if (options.loadBuiltIns !== false) {
+          this.loadBuiltInPacks();
+        }
+        for (const pack of options.extraPacks ?? []) {
+          this.register(pack, { allowOverride: true });
+        }
+      }
+      loadBuiltInPacks() {
+        const packsDir = (0, import_node_path2.join)(resolvePackageRoot(), "profiles", "packs");
+        if (!(0, import_node_fs.existsSync)(packsDir)) return;
+        const files = (0, import_node_fs.readdirSync)(packsDir).filter((name) => name.endsWith(".json")).sort((a, b) => a.localeCompare(b));
+        for (const file of files) {
+          const raw = JSON.parse((0, import_node_fs.readFileSync)((0, import_node_path2.join)(packsDir, file), "utf-8"));
+          this.register(raw, { allowOverride: true });
+        }
+      }
+      list() {
+        return [...this.packs.values()].sort((a, b) => a.id.localeCompare(b.id)).map((pack) => cloneJson(pack));
+      }
+      has(id) {
+        return this.packs.has(id);
+      }
+      get(id) {
+        const pack = this.packs.get(id);
+        return pack ? cloneJson(pack) : void 0;
+      }
+      register(rawPack, options = {}) {
+        const validation = validateProfilePack(rawPack);
+        if (!validation.valid) {
+          const hasCycle = validation.errors.some((e) => e.includes("Circular extendsTier"));
+          throw new ProfilePackError(
+            hasCycle ? "PROFILE_INHERITANCE_CYCLE" : "PROFILE_SCHEMA_INVALID",
+            `Invalid profile pack: ${validation.errors.join("; ")}`,
+            { errors: validation.errors }
+          );
+        }
+        const pack = cloneJson(rawPack);
+        if (this.packs.has(pack.id) && !options.allowOverride) {
+          throw new ProfilePackError(
+            "PROFILE_DUPLICATE_ID",
+            `Profile pack "${pack.id}" is already registered.`,
+            { packId: pack.id }
+          );
+        }
+        this.packs.set(pack.id, pack);
+        return cloneJson(pack);
+      }
+      async registerFromFile(filePath, options = {}) {
+        const raw = JSON.parse(await (0, import_promises2.readFile)(filePath, "utf-8"));
+        return this.register(raw, options);
+      }
+      resolveTierChain(packId, requestedTier, visiting) {
+        const pack = this.packs.get(packId);
+        if (!pack) {
+          throw new ProfilePackError(
+            "PROFILE_NOT_FOUND",
+            `Unknown profile pack "${packId}". Available packs: ${[...this.packs.keys()].sort().join(", ")}`,
+            { packId }
+          );
+        }
+        const tierId = requestedTier ?? pack.defaultTier ?? Object.keys(pack.tiers)[0];
+        if (!tierId || !Object.prototype.hasOwnProperty.call(pack.tiers, tierId)) {
+          throw new ProfilePackError(
+            "PROFILE_TIER_NOT_FOUND",
+            `Unknown tier "${String(tierId)}" in profile pack "${packId}". Available tiers: ${Object.keys(pack.tiers).join(", ")}`,
+            { packId, tier: tierId }
+          );
+        }
+        const key = `${packId}:${tierId}`;
+        if (visiting.has(key)) {
+          throw new ProfilePackError(
+            "PROFILE_INHERITANCE_CYCLE",
+            `Circular profile inheritance detected at "${key}".`,
+            { key, chain: [...visiting, key] }
+          );
+        }
+        visiting.add(key);
+        const tierDef = pack.tiers[tierId];
+        const chain = [];
+        if (tierDef.extendsPack) {
+          const parsedParent = parseProfilePackSpec(tierDef.extendsPack);
+          chain.push(...this.resolveTierChain(parsedParent.packId, parsedParent.tier, visiting));
+        }
+        if (tierDef.extendsTier) {
+          chain.push(...this.resolveTierChain(packId, tierDef.extendsTier, visiting));
+        }
+        visiting.delete(key);
+        chain.push({ pack, tierId, tierDef });
+        return chain;
+      }
+      explain(packId, tier) {
+        const parsed = packId.includes(":") && !tier ? parseProfilePackSpec(packId) : { packId, tier };
+        const chain = this.resolveTierChain(parsed.packId, parsed.tier, /* @__PURE__ */ new Set());
+        const targetEntry = chain[chain.length - 1];
+        const composed = this.composeResolvedChains([chain], [`${targetEntry.pack.id}:${targetEntry.tierId}`]);
+        return {
+          packId: targetEntry.pack.id,
+          version: targetEntry.pack.version,
+          title: targetEntry.pack.title,
+          summary: targetEntry.pack.summary,
+          tier: targetEntry.tierId,
+          tierTitle: targetEntry.tierDef.title,
+          tierSummary: targetEntry.tierDef.summary,
+          inheritanceChain: chain.map((item) => `${item.pack.id}:${item.tierId}`),
+          manualConfirmations: cloneJson(targetEntry.tierDef.manualConfirmations ?? []),
+          artifactNodes: composed.artifactNodes,
+          conditionalNodes: composed.conditionalNodes,
+          allowedEdges: composed.allowedEdges,
+          skillBindings: composed.skillBindings,
+          surfaceTestRouting: composed.surfaceTestRouting,
+          forbiddenSkills: composed.forbiddenSkills,
+          exitGates: composed.exitGates,
+          completeness: composed.completeness
+        };
+      }
+      compose(packSpecs) {
+        if (packSpecs.length === 0) {
+          throw new ProfilePackError("PROFILE_SPEC_INVALID", "At least one profile pack spec is required to compose.");
+        }
+        const normalizedSpecs = [];
+        const chains = [];
+        const seenExactSpec = /* @__PURE__ */ new Set();
+        for (const rawSpec of packSpecs) {
+          const { packId, tier } = parseProfilePackSpec(rawSpec);
+          const chain = this.resolveTierChain(packId, tier, /* @__PURE__ */ new Set());
+          const leaf = chain[chain.length - 1];
+          const canonicalSpec = `${leaf.pack.id}:${leaf.tierId}`;
+          if (!seenExactSpec.has(canonicalSpec)) {
+            seenExactSpec.add(canonicalSpec);
+            normalizedSpecs.push(canonicalSpec);
+            chains.push(chain);
+          }
+        }
+        return this.composeResolvedChains(chains, normalizedSpecs);
+      }
+      composeResolvedChains(chains, specs) {
+        const nodeMap = /* @__PURE__ */ new Map();
+        const conditionalMap = /* @__PURE__ */ new Map();
+        const edgeMap = /* @__PURE__ */ new Map();
+        const skillBindings = emptySkillBindings();
+        const forbiddenMap = /* @__PURE__ */ new Map();
+        const exitGateMap = /* @__PURE__ */ new Map();
+        const packSummaries = [];
+        const inheritanceChains = {};
+        const contributingPacks = /* @__PURE__ */ new Map();
+        for (const chain of chains) {
+          const leaf = chain[chain.length - 1];
+          const leafKey = `${leaf.pack.id}:${leaf.tierId}`;
+          packSummaries.push({
+            id: leaf.pack.id,
+            version: leaf.pack.version,
+            tier: leaf.tierId,
+            title: leaf.pack.title
+          });
+          inheritanceChains[leafKey] = chain.map((item) => `${item.pack.id}:${item.tierId}`);
+          const chainRequestedGateIds = /* @__PURE__ */ new Set();
+          const chainPacks = /* @__PURE__ */ new Map();
+          for (const step of chain) {
+            contributingPacks.set(step.pack.id, step.pack);
+            chainPacks.set(step.pack.id, step.pack);
+            const packNodeLookup = new Map(step.pack.artifactNodes.map((node) => [node.type, node]));
+            for (const nodeType of step.tierDef.includedNodes) {
+              const def = packNodeLookup.get(nodeType);
+              if (!def) {
+                throw new ProfilePackError(
+                  "PROFILE_NODE_UNDEFINED",
+                  `Node "${nodeType}" in ${step.pack.id}:${step.tierId} is not defined in artifactNodes.`,
+                  { packId: step.pack.id, tier: step.tierId, nodeType }
+                );
+              }
+              const existing = nodeMap.get(nodeType);
+              if (existing) {
+                if (existing.dimension !== def.dimension) {
+                  throw new ProfilePackError(
+                    "PROFILE_NODE_DIMENSION_CONFLICT",
+                    `Node "${nodeType}" has conflicting dimensions ("${existing.dimension}" vs "${def.dimension}") across composed packs.`,
+                    { nodeType, leftDimension: existing.dimension, rightDimension: def.dimension }
+                  );
+                }
+                if (existing.format !== void 0 && def.format !== void 0 && existing.format !== def.format) {
+                  throw new ProfilePackError(
+                    "PROFILE_NODE_CONTRACT_CONFLICT",
+                    `Node "${nodeType}" has conflicting formats ("${existing.format}" vs "${def.format}") across composed packs.`,
+                    { nodeType, field: "format", leftValue: existing.format, rightValue: def.format }
+                  );
+                }
+                if (existing.format === void 0 && def.format !== void 0) {
+                  existing.format = def.format;
+                }
+                if (existing.idField !== void 0 && def.idField !== void 0 && existing.idField !== def.idField) {
+                  throw new ProfilePackError(
+                    "PROFILE_NODE_CONTRACT_CONFLICT",
+                    `Node "${nodeType}" has conflicting idField ("${existing.idField}" vs "${def.idField}") across composed packs.`,
+                    { nodeType, field: "idField", leftValue: existing.idField, rightValue: def.idField }
+                  );
+                }
+                if (existing.idField === void 0 && def.idField !== void 0) {
+                  existing.idField = def.idField;
+                }
+                if (existing.idPatterns !== void 0 && def.idPatterns !== void 0) {
+                  const leftPatterns = [...new Set(existing.idPatterns)].sort((a, b) => a.localeCompare(b));
+                  const rightPatterns = [...new Set(def.idPatterns)].sort((a, b) => a.localeCompare(b));
+                  if (JSON.stringify(leftPatterns) !== JSON.stringify(rightPatterns)) {
+                    throw new ProfilePackError(
+                      "PROFILE_NODE_CONTRACT_CONFLICT",
+                      `Node "${nodeType}" has incompatible idPatterns (${leftPatterns.join(", ")} vs ${rightPatterns.join(", ")}) across composed packs.`,
+                      { nodeType, field: "idPatterns", leftValue: leftPatterns, rightValue: rightPatterns }
+                    );
+                  }
+                } else if (existing.idPatterns === void 0 && def.idPatterns !== void 0) {
+                  existing.idPatterns = cloneJson(def.idPatterns);
+                }
+                existing.required = existing.required || def.required;
+                if (def.defaultPaths) {
+                  const mergedPaths = /* @__PURE__ */ new Set([...existing.defaultPaths ?? [], ...def.defaultPaths]);
+                  existing.defaultPaths = [...mergedPaths];
+                }
+              } else {
+                nodeMap.set(nodeType, cloneJson(def));
+              }
+            }
+            for (const cond of step.tierDef.conditionalNodes ?? []) {
+              if (!conditionalMap.has(cond.type)) {
+                conditionalMap.set(cond.type, cloneJson(cond));
+              }
+            }
+            for (const gateId of step.tierDef.exitGates ?? []) {
+              chainRequestedGateIds.add(gateId);
+            }
+          }
+          for (const pack of chainPacks.values()) {
+            for (const gate of pack.exitGates) {
+              if (chainRequestedGateIds.size > 0 && !chainRequestedGateIds.has(gate.id)) {
+                continue;
+              }
+              const existing = exitGateMap.get(gate.id);
+              if (existing) {
+                existing.blocking = existing.blocking || gate.blocking;
+              } else {
+                exitGateMap.set(gate.id, cloneJson(gate));
+              }
+            }
+          }
+        }
+        for (const pack of contributingPacks.values()) {
+          for (const edge2 of pack.allowedEdges) {
+            const key = `${edge2.from}|${edge2.to}|${edge2.kind}`;
+            if (!edgeMap.has(key)) {
+              edgeMap.set(key, cloneJson(edge2));
+            }
+          }
+          mergeSkillBindingsInto(skillBindings, pack.skillBindings);
+          for (const rule of pack.forbiddenSkills ?? []) {
+            const key = `${rule.skillFamily}::${rule.surface}`;
+            if (!forbiddenMap.has(key)) {
+              forbiddenMap.set(key, cloneJson(rule));
+            }
+          }
+        }
+        for (const chain of chains) {
+          for (const step of chain) {
+            mergeSkillBindingsInto(skillBindings, step.tierDef.skillBindings);
+          }
+        }
+        const forbiddenRules = [...forbiddenMap.values()];
+        for (const phase of ["generate", "deterministicCheck", "independentReview", "test", "release", "optionalAddons"]) {
+          for (const ref of skillBindings[phase] ?? []) {
+            const surface = ref.surface ?? "general";
+            const violated = forbiddenRules.find(
+              (rule) => rule.skillFamily === ref.skillFamily && rule.surface === surface
+            );
+            if (violated) {
+              throw new ProfilePackError(
+                "PROFILE_SKILL_CONFLICT",
+                `Skill binding conflict on surface "${surface}": "${ref.skillFamily}" is forbidden (${violated.reason}).`,
+                { skillFamily: ref.skillFamily, surface, reason: violated.reason }
+              );
+            }
+          }
+        }
+        if (skillBindings.optionalAddons && skillBindings.optionalAddons.length === 0) {
+          delete skillBindings.optionalAddons;
+        }
+        const composed = {
+          schemaVersion: "1.0",
+          specs,
+          packs: packSummaries,
+          inheritanceChains,
+          artifactNodes: [...nodeMap.values()],
+          conditionalNodes: [...conditionalMap.values()],
+          allowedEdges: [...edgeMap.values()],
+          skillBindings,
+          surfaceTestRouting: buildSurfaceTestRouting(skillBindings.test),
+          forbiddenSkills: forbiddenRules,
+          exitGates: [...exitGateMap.values()],
+          completeness: {
+            complete: false,
+            coveredDimensions: [],
+            missingDimensions: [...ALL_COMPLETENESS_DIMENSIONS],
+            byDimension: { value: [], ontology: [], epistemology: [], methodology: [] },
+            warnings: []
+          }
+        };
+        composed.completeness = checkProfileDimensionCompleteness(composed);
+        return composed;
+      }
+      matchByAnswers(answers) {
+        const tokens = [
+          answers.text ?? "",
+          ...answers.keywords ?? [],
+          ...answers.projectShapes ?? [],
+          ...answers.goals ?? []
+        ].join(" ").toLowerCase();
+        const results = [];
+        for (const pack of this.packs.values()) {
+          const tierScores = /* @__PURE__ */ new Map();
+          const ensureTier = (tierId) => {
+            if (!tierScores.has(tierId)) {
+              tierScores.set(tierId, { score: 0, signals: [] });
+            }
+            return tierScores.get(tierId);
+          };
+          for (const signal of pack.selectionSignals) {
+            if (typeof signal === "string") {
+              const hit = tokens.includes(signal.toLowerCase());
+              if (hit) {
+                const tierId = pack.defaultTier ?? Object.keys(pack.tiers)[0];
+                const bucket = ensureTier(tierId);
+                bucket.score += 1;
+                bucket.signals.push(signal);
+              }
+              continue;
+            }
+            const matchedKeywords = signal.keywords.filter((kw) => tokens.includes(kw.toLowerCase()));
+            if (matchedKeywords.length > 0) {
+              const tierId = signal.recommendedTier && pack.tiers[signal.recommendedTier] ? signal.recommendedTier : pack.defaultTier ?? Object.keys(pack.tiers)[0];
+              const bucket = ensureTier(tierId);
+              bucket.score += (signal.weight ?? 1) * matchedKeywords.length;
+              bucket.signals.push(`${signal.label}\uFF08\u547D\u4E2D\uFF1A${matchedKeywords.join(", ")}\uFF09`);
+            }
+          }
+          if (pack.id === "skill-family") {
+            if (answers.hasSkill && answers.complexity === "lightweight") {
+              const b = ensureTier("L1");
+              b.score += 3;
+              b.signals.push("\u8F7B\u91CF\u5355\u6280\u80FD\u9700\u6C42\uFF08L1\uFF09");
+            } else if (answers.isMultiHostSkillFamily || answers.hasSkill && answers.complexity !== "lightweight") {
+              const b = ensureTier("L2");
+              b.score += 3;
+              b.signals.push("\u591A\u5BBF\u4E3B\u6280\u80FD\u65CF\u6216\u6807\u51C6\u6F14\u8FDB\u6863\uFF08L2\uFF09");
+            }
+          } else if (pack.id === "software-engineering") {
+            if (answers.hasWebUi) {
+              const b = ensureTier("web");
+              b.score += 3;
+              b.signals.push("\u5305\u542B Web \u6D4F\u89C8\u5668\u4EA4\u4E92\u754C\u9762");
+            }
+            if (answers.hasApi) {
+              const b = ensureTier("api");
+              b.score += 2.5;
+              b.signals.push("\u5305\u542B\u540E\u7AEF API \u670D\u52A1");
+            }
+            if (answers.hasCli) {
+              const b = ensureTier("cli");
+              b.score += 2.5;
+              b.signals.push("\u5305\u542B\u547D\u4EE4\u884C CLI \u5DE5\u5177");
+            }
+            if (answers.hasDesktop) {
+              const b = ensureTier("desktop");
+              b.score += 2.5;
+              b.signals.push("\u5305\u542B\u684C\u9762\u5BA2\u6237\u7AEF\u5E94\u7528");
+            }
+          } else if (pack.id === "portfolio-governance") {
+            if (answers.isMultiRepoPortfolio) {
+              const b = ensureTier("standard");
+              b.score += 3.5;
+              b.signals.push("\u6D89\u53CA\u591A\u4ED3\u7EDF\u7B79\u5206\u914D\u4E0E\u8DE8\u4ED3\u56DE\u6307\u6CBB\u7406");
+            }
+          }
+          const recommendedAddons = [];
+          if (pack.id === "software-engineering") {
+            if (answers.needsProcessModeling || /流程|bpmn|sop|flow-architect/i.test(tokens)) {
+              recommendedAddons.push("flow-architect");
+            }
+            if (answers.needsCostModeling || /成本|造价|预算|cost-modeler/i.test(tokens)) {
+              recommendedAddons.push("cost-modeler");
+            }
+          }
+          for (const [tierId, entry] of tierScores.entries()) {
+            if (entry.score <= 0) continue;
+            const tierDef = pack.tiers[tierId];
+            if (!tierDef) continue;
+            results.push({
+              packId: pack.id,
+              tier: tierId,
+              packTitle: pack.title,
+              tierTitle: tierDef.title,
+              score: Number(entry.score.toFixed(2)),
+              matchedSignals: [...new Set(entry.signals)],
+              recommendedAddons,
+              reason: `\u5339\u914D\u7279\u5F81\uFF1A${[...new Set(entry.signals)].join("\uFF1B")}`
+            });
+          }
+        }
+        return results.sort((a, b) => b.score - a.score || a.packId.localeCompare(b.packId) || a.tier.localeCompare(b.tier));
+      }
+    };
+  }
+});
+
 // src/doctor.ts
 function getShapeValidator() {
   if (!_validateConfigShape) {
-    const AjvCtor = import_ajv.default;
+    const AjvCtor = import_ajv2.default;
     const ajv = new AjvCtor({ allErrors: true, strict: false });
     _validateConfigShape = ajv.compile(CONFIG_SHAPE_SCHEMA);
   }
@@ -526,6 +1619,9 @@ function collectNestedUnknownKeyWarnings(document, warnings) {
   }
   warnUnknownObjectKeys(document.implementationSurface, "implementationSurface", IMPLEMENTATION_SURFACE_KEYS, warnings);
   warnUnknownObjectKeys(document.knowledgeAssets, "knowledgeAssets", KNOWLEDGE_ASSETS_KEYS, warnings);
+  if (document.profilePacks && typeof document.profilePacks === "object" && !Array.isArray(document.profilePacks)) {
+    warnUnknownObjectKeys(document.profilePacks, "profilePacks", PROFILE_PACKS_OBJECT_KEYS, warnings);
+  }
 }
 function typeHasDefaultPaths(typeName) {
   const base = DEFAULT_SCHEMA.types[typeName];
@@ -664,7 +1760,7 @@ function collectE2eConfigErrors(e2e, errors) {
     if (typeof runnerRecord.root !== "string" || !runnerRecord.root.trim()) {
       pushError(errors, `${runnerPath}.root`, `Invalid e2e.runners[${name}].root: must be a non-empty string.`);
     } else {
-      if ((0, import_node_path2.isAbsolute)(runnerRecord.root)) {
+      if ((0, import_node_path3.isAbsolute)(runnerRecord.root)) {
         pushError(errors, `${runnerPath}.root`, `Invalid e2e.runners[${name}].root: "${runnerRecord.root}" must not be an absolute path.`);
       }
       if (runnerRecord.root.replace(/\\/g, "/").split("/").includes("..")) {
@@ -788,6 +1884,13 @@ function collectStudioConfigErrors(value, errors) {
     pushError(errors, "studio", "studio \u914D\u7F6E\u65E0\u6548\uFF1A\u5FC5\u987B\u4E3A\u952E\u503C\u5BF9\u8C61\uFF0C\u4F9B\u5DE5\u4F5C\u53F0\u58F0\u660E\u626B\u63CF\u76EE\u5F55\u4E0E\u5C55\u793A\u5206\u7EC4\u3002");
   }
 }
+function collectProfilePacksErrors(value, errors) {
+  if (value === void 0) return;
+  const normalized = normalizeProfilePacksDeclaration(value, { validateBuiltInRefs: true });
+  for (const errItem of normalized.errors) {
+    pushError(errors, errItem.path, errItem.message);
+  }
+}
 function collectExistingLoaderErrors(document, errors) {
   collectCustomTypePathErrors(document.types, errors);
   collectJsonArtifactTypeErrors(document.types, errors);
@@ -797,6 +1900,7 @@ function collectExistingLoaderErrors(document, errors) {
   collectImplementationSurfaceErrors(document.implementationSurface, errors);
   collectKnowledgeAssetsErrors(document.knowledgeAssets, errors);
   collectStudioConfigErrors(document.studio, errors);
+  collectProfilePacksErrors(document.profilePacks, errors);
   collectAllowedEdgesPresenceError(document, errors);
 }
 function diagnoseConfigDocument(parsed) {
@@ -831,10 +1935,10 @@ function diagnoseConfigDocument(parsed) {
   return { errors, warnings };
 }
 async function diagnoseProjectConfig(root) {
-  const configPath = (0, import_node_path2.join)(root, "artifact-graph.config.yaml");
+  const configPath = (0, import_node_path3.join)(root, "artifact-graph.config.yaml");
   let raw;
   try {
-    raw = await (0, import_promises2.readFile)(configPath, "utf-8");
+    raw = await (0, import_promises3.readFile)(configPath, "utf-8");
   } catch (error) {
     if (error.code === "ENOENT") {
       return { exists: false, errors: [], warnings: [] };
@@ -851,7 +1955,7 @@ async function diagnoseProjectConfig(root) {
   }
   let document;
   try {
-    document = import_js_yaml.default.load(raw) ?? {};
+    document = import_js_yaml2.default.load(raw) ?? {};
   } catch (error) {
     return {
       exists: true,
@@ -866,15 +1970,16 @@ async function diagnoseProjectConfig(root) {
   const diagnosis = diagnoseConfigDocument(document);
   return { exists: true, errors: diagnosis.errors, warnings: diagnosis.warnings };
 }
-var import_js_yaml, import_ajv, import_promises2, import_node_path2, KNOWN_TOP_LEVEL_KEYS, IMPLEMENTATION_SURFACE_KEYS, KNOWLEDGE_ASSETS_KEYS, TYPE_OBJECT_KEYS, EXTRA_FIELD_KEYS, EDGE_RULE_KEYS, CONTEXT_KEYS, ID_RANGE_ENTRY_KEYS, RELATION_SEMANTICS_KEYS, RELATION_PARTIAL_KEYS, E2E_KEYS, WAIVER_KEYS, RUNNER_KEYS, EDGE_RULE_SCHEMA, EXTRA_FIELD_SCHEMA, ID_RANGE_ENTRY_SCHEMA, CONFIG_SHAPE_SCHEMA, _validateConfigShape, ALLOWED_EDGES_REQUIRED_MESSAGE;
+var import_js_yaml2, import_ajv2, import_promises3, import_node_path3, KNOWN_TOP_LEVEL_KEYS, PROFILE_PACKS_OBJECT_KEYS, IMPLEMENTATION_SURFACE_KEYS, KNOWLEDGE_ASSETS_KEYS, TYPE_OBJECT_KEYS, EXTRA_FIELD_KEYS, EDGE_RULE_KEYS, CONTEXT_KEYS, ID_RANGE_ENTRY_KEYS, RELATION_SEMANTICS_KEYS, RELATION_PARTIAL_KEYS, E2E_KEYS, WAIVER_KEYS, RUNNER_KEYS, EDGE_RULE_SCHEMA, EXTRA_FIELD_SCHEMA, ID_RANGE_ENTRY_SCHEMA, CONFIG_SHAPE_SCHEMA, _validateConfigShape, ALLOWED_EDGES_REQUIRED_MESSAGE;
 var init_doctor = __esm({
   "src/doctor.ts"() {
     "use strict";
-    import_js_yaml = __toESM(require("js-yaml"), 1);
-    import_ajv = __toESM(require("ajv"), 1);
-    import_promises2 = require("fs/promises");
-    import_node_path2 = require("path");
+    import_js_yaml2 = __toESM(require("js-yaml"), 1);
+    import_ajv2 = __toESM(require("ajv"), 1);
+    import_promises3 = require("fs/promises");
+    import_node_path3 = require("path");
     init_index();
+    init_profile_pack_registry();
     KNOWN_TOP_LEVEL_KEYS = /* @__PURE__ */ new Set([
       "types",
       "idPatterns",
@@ -889,8 +1994,10 @@ var init_doctor = __esm({
       "e2e",
       "implementationSurface",
       "knowledgeAssets",
-      "studio"
+      "studio",
+      "profilePacks"
     ]);
+    PROFILE_PACKS_OBJECT_KEYS = /* @__PURE__ */ new Set(["packs", "customPaths", "customDirs"]);
     IMPLEMENTATION_SURFACE_KEYS = /* @__PURE__ */ new Set([
       "entryGlobs",
       "excludeGlobs",
@@ -1317,8 +2424,8 @@ async function auditVersionLock(root, lockPath = VERSION_LOCK_PATH, graph, confi
   for (const entry of lock.locks) {
     if (entry.kind !== "verifies") continue;
     const sourcePath = entry.source.path;
-    const fullSourcePath = (0, import_node_path3.join)(root, sourcePath);
-    if (!(0, import_node_fs.existsSync)(fullSourcePath)) continue;
+    const fullSourcePath = (0, import_node_path4.join)(root, sourcePath);
+    if (!(0, import_node_fs2.existsSync)(fullSourcePath)) continue;
     let liveness = livenessCache.get(sourcePath);
     if (liveness === void 0) {
       liveness = await getTestFileRunnerLiveness(root, sourcePath, schema);
@@ -1432,14 +2539,14 @@ async function auditVersionLock(root, lockPath = VERSION_LOCK_PATH, graph, confi
         currentArtifactHash: targetNode.contentHash
       });
     }
-    if (!(0, import_node_fs.existsSync)((0, import_node_path3.join)(root, sourceNode.path))) {
+    if (!(0, import_node_fs2.existsSync)((0, import_node_path4.join)(root, sourceNode.path))) {
       entryIssues.push({
         status: "orphan_lock",
         edgeId: relEdgeId,
         message: `Artifact relation source file ${sourceNode.path} no longer exists`
       });
     }
-    if (!(0, import_node_fs.existsSync)((0, import_node_path3.join)(root, targetNode.path))) {
+    if (!(0, import_node_fs2.existsSync)((0, import_node_path4.join)(root, targetNode.path))) {
       entryIssues.push({
         status: "orphan_lock",
         edgeId: relEdgeId,
@@ -2203,7 +3310,7 @@ function renderTraceVersionMarkdown(result) {
 async function readVersionLock(root, lockPath) {
   const safeLockPath = normalizeRelativePath(root, lockPath);
   try {
-    const raw = await (0, import_promises3.readFile)((0, import_node_path3.join)(root, safeLockPath), "utf-8");
+    const raw = await (0, import_promises4.readFile)((0, import_node_path4.join)(root, safeLockPath), "utf-8");
     let parsed;
     try {
       parsed = JSON.parse(raw);
@@ -2412,7 +3519,7 @@ function resolveRegularAssetRelativePath(root, inputPath) {
     throw new Error(`Invalid knowledge asset path: ${String(inputPath)}`);
   }
   const trimmed = inputPath.trim();
-  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[A-Za-z]:/.test(trimmed) || (0, import_node_path3.isAbsolute)(trimmed)) {
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[A-Za-z]:/.test(trimmed) || (0, import_node_path4.isAbsolute)(trimmed)) {
     throw new Error(`Knowledge asset path must be a repository-relative path (got absolute path "${inputPath}")`);
   }
   const slashNorm = trimmed.replace(/\\/g, "/");
@@ -2425,14 +3532,14 @@ function resolveRegularAssetRelativePath(root, inputPath) {
     throw new Error(`Invalid knowledge asset path: "${inputPath}"`);
   }
   const rel = segments.join("/");
-  const resolvedRoot = (0, import_node_path3.resolve)(root);
-  const realRoot = (0, import_node_fs.existsSync)(resolvedRoot) ? (0, import_node_fs.realpathSync)(resolvedRoot) : resolvedRoot;
+  const resolvedRoot = (0, import_node_path4.resolve)(root);
+  const realRoot = (0, import_node_fs2.existsSync)(resolvedRoot) ? (0, import_node_fs2.realpathSync)(resolvedRoot) : resolvedRoot;
   let cursor = realRoot;
   for (let idx = 0; idx < segments.length; idx += 1) {
-    cursor = (0, import_node_path3.join)(cursor, segments[idx]);
+    cursor = (0, import_node_path4.join)(cursor, segments[idx]);
     let st;
     try {
-      st = (0, import_node_fs.lstatSync)(cursor);
+      st = (0, import_node_fs2.lstatSync)(cursor);
     } catch (err) {
       if (err.code === "ENOENT") {
         throw new Error(`Declared knowledge asset "${inputPath}" does not exist at ${rel}`);
@@ -2466,7 +3573,7 @@ async function isKnowledgeAssetRelevantPath(root, candidatePath, schema, lockPat
   for (const node of index.nodes) {
     if (node.sourceKind !== "artifact" || !node.path.toLowerCase().endsWith(".md")) continue;
     try {
-      const raw = await (0, import_promises3.readFile)((0, import_node_path3.join)(root, node.path), "utf-8");
+      const raw = await (0, import_promises4.readFile)((0, import_node_path4.join)(root, node.path), "utf-8");
       const fm = parseSafeFrontmatter(raw).data?.knowledge_assets;
       if (Array.isArray(fm) && fm.some((p) => typeof p === "string" && p.trim().replace(/\\/g, "/").replace(/^\.\//, "") === normalized)) {
         return true;
@@ -2482,8 +3589,8 @@ async function discoverDeclaredKnowledgeAssets(root, index, schema, hashCache, s
   const excludeGlobs = schema.knowledgeAssets?.excludeGlobs ?? [];
   for (const pat of globs) assertSafeAssetGlobPattern(pat, "knowledgeAssets.globs");
   for (const pat of excludeGlobs) assertSafeAssetGlobPattern(pat, "knowledgeAssets.excludeGlobs");
-  const resolvedRoot = (0, import_node_path3.resolve)(root);
-  const realRoot = (0, import_node_fs.existsSync)(resolvedRoot) ? (0, import_node_fs.realpathSync)(resolvedRoot) : resolvedRoot;
+  const resolvedRoot = (0, import_node_path4.resolve)(root);
+  const realRoot = (0, import_node_fs2.existsSync)(resolvedRoot) ? (0, import_node_fs2.realpathSync)(resolvedRoot) : resolvedRoot;
   if (globs.length > 0) {
     const explicitHidden = collectExplicitHiddenDirSegments(globs);
     const { readdir: readdir6 } = await import("fs/promises");
@@ -2497,8 +3604,8 @@ async function discoverDeclaredKnowledgeAssets(root, index, schema, hashCache, s
       for (const ent of entries) {
         if (SKIPPED_WALK_DIRS.has(ent.name)) continue;
         if (ent.name.startsWith(".") && !explicitHidden.some((seg) => matchesRunnerGlob(ent.name, seg))) continue;
-        const full = (0, import_node_path3.join)(dirAbs, ent.name);
-        const rel = (0, import_node_path3.relative)(realRoot, full).replace(/\\/g, "/");
+        const full = (0, import_node_path4.join)(dirAbs, ent.name);
+        const rel = (0, import_node_path4.relative)(realRoot, full).replace(/\\/g, "/");
         if (ent.isSymbolicLink()) {
           if (globs.some((pat) => globMayTraverseDirectory(pat, rel)) && !excludeGlobs.some((pat) => matchesRunnerGlob(rel, pat) || matchesRunnerGlob(`${rel}/x`, pat))) {
             throw new Error(`Symlink path is outside allowed policy: ${rel}`);
@@ -2532,7 +3639,7 @@ async function discoverDeclaredKnowledgeAssets(root, index, schema, hashCache, s
     if (node.sourceKind !== "artifact" || !node.path.toLowerCase().endsWith(".md")) continue;
     let raw;
     try {
-      raw = await (0, import_promises3.readFile)((0, import_node_path3.join)(root, node.path), "utf-8");
+      raw = await (0, import_promises4.readFile)((0, import_node_path4.join)(root, node.path), "utf-8");
     } catch {
       continue;
     }
@@ -2598,9 +3705,9 @@ function requireSafeRelativePath(value, path) {
 }
 async function writeVersionLock(root, lockPath, lock) {
   const safeLockPath = normalizeRelativePath(root, lockPath);
-  const fullPath = (0, import_node_path3.join)(root, safeLockPath);
-  await (0, import_promises3.mkdir)((0, import_node_path3.dirname)(fullPath), { recursive: true });
-  await (0, import_promises3.writeFile)(fullPath, `${JSON.stringify(lock, null, 2)}
+  const fullPath = (0, import_node_path4.join)(root, safeLockPath);
+  await (0, import_promises4.mkdir)((0, import_node_path4.dirname)(fullPath), { recursive: true });
+  await (0, import_promises4.writeFile)(fullPath, `${JSON.stringify(lock, null, 2)}
 `);
 }
 function implementationEdges(index) {
@@ -2784,7 +3891,7 @@ async function hashRelativePath(root, path, cache) {
   const normalized = normalizeRelativePath(root, path);
   const cached = cache.get(normalized);
   if (cached) return cached;
-  const content = await (0, import_promises3.readFile)((0, import_node_path3.join)(root, normalized));
+  const content = await (0, import_promises4.readFile)((0, import_node_path4.join)(root, normalized));
   const hash = `sha256:${(0, import_node_crypto.createHash)("sha256").update(content).digest("hex")}`;
   cache.set(normalized, hash);
   return hash;
@@ -2892,7 +3999,7 @@ async function isEmptyShellTestFile(root, relPath, cache) {
   }
   try {
     const safePath = normalizeRelativePath(root, relPath);
-    const raw = await (0, import_promises3.readFile)((0, import_node_path3.join)(root, safePath), "utf-8");
+    const raw = await (0, import_promises4.readFile)((0, import_node_path4.join)(root, safePath), "utf-8");
     const stripped = stripCodeComments(raw, relPath.toLowerCase().endsWith(".py"));
     const isEmpty = !REAL_TEST_OR_ASSERT_RE.test(stripped);
     cache.set(relPath, isEmpty);
@@ -2904,8 +4011,8 @@ async function isEmptyShellTestFile(root, relPath, cache) {
 }
 function nearestExistingAncestorSync(absPath) {
   let cursor = absPath;
-  while (!(0, import_node_fs.existsSync)(cursor)) {
-    const parent = (0, import_node_path3.dirname)(cursor);
+  while (!(0, import_node_fs2.existsSync)(cursor)) {
+    const parent = (0, import_node_path4.dirname)(cursor);
     if (parent === cursor) break;
     cursor = parent;
   }
@@ -2916,29 +4023,29 @@ function normalizeRelativePath(root, inputPath) {
     throw new Error(`Invalid path: ${inputPath}`);
   }
   const normalizedInput = inputPath.replace(/\\/g, "/");
-  const resolvedRoot = (0, import_node_path3.resolve)(root);
-  const realRoot = (0, import_node_fs.existsSync)(resolvedRoot) ? (0, import_node_fs.realpathSync)(resolvedRoot) : resolvedRoot;
-  const resolvedTarget = (0, import_node_path3.isAbsolute)(normalizedInput) ? (() => {
-    const abs = (0, import_node_path3.resolve)(normalizedInput);
+  const resolvedRoot = (0, import_node_path4.resolve)(root);
+  const realRoot = (0, import_node_fs2.existsSync)(resolvedRoot) ? (0, import_node_fs2.realpathSync)(resolvedRoot) : resolvedRoot;
+  const resolvedTarget = (0, import_node_path4.isAbsolute)(normalizedInput) ? (() => {
+    const abs = (0, import_node_path4.resolve)(normalizedInput);
     const anc = nearestExistingAncestorSync(abs);
-    if (!(0, import_node_fs.existsSync)(anc)) return abs;
-    const tail = (0, import_node_path3.relative)(anc, abs);
-    return tail ? (0, import_node_path3.join)((0, import_node_fs.realpathSync)(anc), tail) : (0, import_node_fs.realpathSync)(anc);
-  })() : (0, import_node_path3.resolve)(realRoot, normalizedInput);
-  const rel = (0, import_node_path3.relative)(realRoot, resolvedTarget).replace(/\\/g, "/");
-  if (rel === "" || rel === ".." || rel.startsWith("../") || (0, import_node_path3.isAbsolute)(rel)) {
+    if (!(0, import_node_fs2.existsSync)(anc)) return abs;
+    const tail = (0, import_node_path4.relative)(anc, abs);
+    return tail ? (0, import_node_path4.join)((0, import_node_fs2.realpathSync)(anc), tail) : (0, import_node_fs2.realpathSync)(anc);
+  })() : (0, import_node_path4.resolve)(realRoot, normalizedInput);
+  const rel = (0, import_node_path4.relative)(realRoot, resolvedTarget).replace(/\\/g, "/");
+  if (rel === "" || rel === ".." || rel.startsWith("../") || (0, import_node_path4.isAbsolute)(rel)) {
     throw new Error(`Path is outside root: ${inputPath}`);
   }
   const ancestor = nearestExistingAncestorSync(resolvedTarget);
-  if ((0, import_node_fs.existsSync)(ancestor)) {
-    const realAncestor = (0, import_node_fs.realpathSync)(ancestor);
-    const relAncestor = (0, import_node_path3.relative)(realRoot, realAncestor).replace(/\\/g, "/");
-    if (relAncestor === ".." || relAncestor.startsWith("../") || (0, import_node_path3.isAbsolute)(relAncestor)) {
+  if ((0, import_node_fs2.existsSync)(ancestor)) {
+    const realAncestor = (0, import_node_fs2.realpathSync)(ancestor);
+    const relAncestor = (0, import_node_path4.relative)(realRoot, realAncestor).replace(/\\/g, "/");
+    if (relAncestor === ".." || relAncestor.startsWith("../") || (0, import_node_path4.isAbsolute)(relAncestor)) {
       throw new Error(`Path escapes root via symlink: ${inputPath}`);
     }
   }
   try {
-    if ((0, import_node_fs.lstatSync)(resolvedTarget).isSymbolicLink()) {
+    if ((0, import_node_fs2.lstatSync)(resolvedTarget).isSymbolicLink()) {
       throw new Error(`Symlink path is outside allowed policy: ${inputPath}`);
     }
   } catch (error) {
@@ -2958,10 +4065,10 @@ async function getTestFileRunnerLiveness(root, filePath, config) {
     if (!/e2e/i.test(filePath) && !/\.e2e\./i.test(filePath)) {
       return "active";
     }
-    const fullSourcePath = (0, import_node_path3.join)(root, filePath);
-    if (!(0, import_node_fs.existsSync)(fullSourcePath)) return "inactive";
+    const fullSourcePath = (0, import_node_path4.join)(root, filePath);
+    if (!(0, import_node_fs2.existsSync)(fullSourcePath)) return "inactive";
     try {
-      const content = await (0, import_promises3.readFile)(fullSourcePath, "utf-8");
+      const content = await (0, import_promises4.readFile)(fullSourcePath, "utf-8");
       return /\/\/!?\s*@(?:e2e_test|tc)\s+/.test(content) ? "active" : "inactive";
     } catch {
       return "inactive";
@@ -3001,14 +4108,14 @@ async function isFileActiveInRunner(root, filePath, runner) {
 function sortUnique2(items) {
   return [...new Set(items)].sort((left, right) => left.localeCompare(right));
 }
-var import_node_crypto, import_node_fs, import_promises3, import_node_path3, VERSION_LOCK_PATH, VERSION_INDEX_SCHEMA_VERSION, VERSION_LOCK_SCHEMA_VERSION, LIVENESS_MESSAGE_PREFIX, VERSION_LOCK_STATUS_LABELS, CODE_TEST_FILE_EXT_RE, REAL_TEST_OR_ASSERT_RE;
+var import_node_crypto, import_node_fs2, import_promises4, import_node_path4, VERSION_LOCK_PATH, VERSION_INDEX_SCHEMA_VERSION, VERSION_LOCK_SCHEMA_VERSION, LIVENESS_MESSAGE_PREFIX, VERSION_LOCK_STATUS_LABELS, CODE_TEST_FILE_EXT_RE, REAL_TEST_OR_ASSERT_RE;
 var init_versioned_traceability = __esm({
   "src/versioned-traceability.ts"() {
     "use strict";
     import_node_crypto = require("crypto");
-    import_node_fs = require("fs");
-    import_promises3 = require("fs/promises");
-    import_node_path3 = require("path");
+    import_node_fs2 = require("fs");
+    import_promises4 = require("fs/promises");
+    import_node_path4 = require("path");
     init_index();
     init_glob_matcher();
     init_file_walker();
@@ -3031,9 +4138,1174 @@ var init_versioned_traceability = __esm({
   }
 });
 
+// src/semantic-change-triage.ts
+function isRelationField(key) {
+  return key.startsWith("related_") || RELATION_FIELDS.has(key);
+}
+function canonicalizeValue(value) {
+  if (value === null || value === void 0) return null;
+  if (Array.isArray(value)) {
+    const mapped = value.map(canonicalizeValue);
+    return mapped.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort((a, b) => a.localeCompare(b))) {
+      const val = value[key];
+      if (val !== void 0) {
+        out[key] = canonicalizeValue(val);
+      }
+    }
+    return out;
+  }
+  if (typeof value === "string") {
+    return value.trim();
+  }
+  return value;
+}
+function stableStringify(value) {
+  return JSON.stringify(canonicalizeValue(value));
+}
+function normalizeEol(text) {
+  return (text ?? "").replace(/\r\n/g, "\n");
+}
+function extractTraceabilityAnnotations(text) {
+  const found = /* @__PURE__ */ new Set();
+  const lines = text.split("\n");
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^```|^~~~/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    ANNOTATION_RE.lastIndex = 0;
+    let match;
+    while ((match = ANNOTATION_RE.exec(line)) !== null) {
+      found.add(`@${match[1]}:${match[2]}`);
+    }
+  }
+  return [...found].sort((a, b) => a.localeCompare(b));
+}
+function parseMarkdownParts(raw) {
+  if (!raw.trim()) {
+    return { data: {}, body: "", parseFailed: false };
+  }
+  try {
+    const parsed = parseSafeFrontmatter(raw);
+    const data = parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data) ? parsed.data : {};
+    return { data, body: parsed.content ?? "", parseFailed: false };
+  } catch {
+    return { data: {}, body: raw, parseFailed: true };
+  }
+}
+function isSkillDefinitionPath(filePath, data) {
+  const normalized = filePath.replace(/\\/g, "/");
+  return normalized === "SKILL.md" || normalized.endsWith("/SKILL.md") || data.type === "agent_skill";
+}
+function extractFrontmatterSubsets(data, filePath) {
+  const identity = {};
+  const relations = {};
+  const otherStructured = {};
+  const preserveSkillDescription = isSkillDefinitionPath(filePath, data);
+  for (const [key, value] of Object.entries(data)) {
+    if (IDENTITY_FIELDS.has(key)) {
+      identity[key] = value;
+    } else if (isRelationField(key)) {
+      relations[key] = value;
+    } else if (key !== "title" && key !== "summary" && key !== "date" && (key !== "description" || preserveSkillDescription)) {
+      otherStructured[key] = value;
+    }
+  }
+  return { identity, relations, otherStructured };
+}
+function extractBodyRelations(body) {
+  const result = {};
+  let inFence = false;
+  for (const line of body.split("\n")) {
+    const trimmed = line.trim();
+    if (/^```|^~~~/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = BODY_RELATION_LINE_RE.exec(trimmed);
+    if (match) {
+      const label = match[1];
+      const targets = match[2].split(/[,，、\s]+/).map((item) => item.trim()).filter(Boolean).sort((a, b) => a.localeCompare(b));
+      result[label] = [.../* @__PURE__ */ new Set([...result[label] ?? [], ...targets])].sort((a, b) => a.localeCompare(b));
+    }
+  }
+  return result;
+}
+function isTableSeparatorLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return false;
+  const cells = trimmed.replace(/^\|/, "").replace(/\|$/, "").split("|");
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.trim()));
+}
+function splitTableCells(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim().replace(/\s+/g, " "));
+}
+function normalizeCriticalContent(lines) {
+  return lines.join("").replace(/[\s\p{P}]/gu, "");
+}
+function analyzeMarkdownBody(body) {
+  const lines = body.split("\n");
+  const headings = [];
+  const codeBlocks = [];
+  const tables = [];
+  const gwtBlockCounts = {};
+  let gwtListItemTotal = 0;
+  let acListItemTotal = 0;
+  const proseLines = [];
+  const criticalSections = [];
+  let inFence = false;
+  let fenceMarker = "";
+  let fenceLang = "";
+  let fenceLines = [];
+  let activeSectionKind = "none";
+  let activeGwtKey = "";
+  let activeCritical = null;
+  const flushCritical = () => {
+    if (activeCritical) {
+      criticalSections.push({
+        heading: activeCritical.heading,
+        fingerprint: normalizeCriticalContent(activeCritical.lines)
+      });
+      activeCritical = null;
+    }
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!inFence) {
+      const fenceStart = /^(```+|~~~+)(.*)$/.exec(trimmed);
+      if (fenceStart) {
+        inFence = true;
+        fenceMarker = fenceStart[1][0];
+        fenceLang = fenceStart[2].trim().toLowerCase();
+        fenceLines = [];
+        continue;
+      }
+    } else {
+      if (fenceMarker === "`" && /^`{3,}$/.test(trimmed) || fenceMarker === "~" && /^~{3,}$/.test(trimmed)) {
+        const blockContent = fenceLines.map((l) => l.trimEnd()).join("\n").trim();
+        codeBlocks.push({
+          lang: fenceLang,
+          content: blockContent
+        });
+        if (activeCritical && blockContent) {
+          activeCritical.lines.push(blockContent);
+        }
+        inFence = false;
+        fenceLang = "";
+        fenceLines = [];
+        continue;
+      }
+      fenceLines.push(line);
+      continue;
+    }
+    const headingMatch = /^(#{1,6})\s+(.+?)\s*#*$/.exec(trimmed);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const text = headingMatch[2].trim().replace(/\s+/g, " ");
+      headings.push({ level, text });
+      if (CRITICAL_SECTION_HEADING_RE.test(text)) {
+        flushCritical();
+        activeCritical = { heading: text, level, lines: [] };
+      } else if (activeCritical && level <= activeCritical.level) {
+        flushCritical();
+      } else if (activeCritical) {
+        activeCritical.lines.push(text);
+      }
+      if (/验收标准|验收条件|acceptance\s+criteria/i.test(text)) {
+        activeSectionKind = "ac";
+        activeGwtKey = "acceptance_criteria";
+      } else if (/前提条件|前置条件|触发动作|触发条件|预期结果|given|when|then|场景验收|场景步骤/i.test(text)) {
+        activeSectionKind = "gwt";
+        activeGwtKey = text.toLowerCase();
+      } else if (!activeCritical) {
+        activeSectionKind = "none";
+        activeGwtKey = "";
+      }
+      continue;
+    }
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      const headers = splitTableCells(line);
+      const rows = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim().includes("|") && !/^(#{1,6})\s/.test(lines[j].trim())) {
+        rows.push(splitTableCells(lines[j]));
+        j += 1;
+      }
+      tables.push({ headers, rows });
+      if (activeCritical) {
+        activeCritical.lines.push(headers.join(""), ...rows.map((r) => r.join("")));
+      }
+      i = j - 1;
+      continue;
+    }
+    const gwtMatch = GWT_MARKER_RE.exec(trimmed);
+    if (gwtMatch) {
+      const keyword = gwtMatch[1].toLowerCase();
+      gwtBlockCounts[keyword] = (gwtBlockCounts[keyword] ?? 0) + 1;
+      activeGwtKey = keyword;
+      if (keyword === "\u9A8C\u6536\u6807\u51C6" || keyword === "\u9A8C\u6536\u6761\u4EF6" || keyword === "acceptance criteria") {
+        activeSectionKind = "ac";
+      } else {
+        activeSectionKind = "gwt";
+      }
+    }
+    if (/^(?:[-*+]|\d+\.)\s+\S/.test(trimmed)) {
+      if (activeSectionKind === "ac") {
+        acListItemTotal += 1;
+      } else if (activeSectionKind === "gwt" || gwtMatch) {
+        gwtListItemTotal += 1;
+        if (activeGwtKey) {
+          gwtBlockCounts[`${activeGwtKey}:items`] = (gwtBlockCounts[`${activeGwtKey}:items`] ?? 0) + 1;
+        }
+      }
+    }
+    if (activeCritical && trimmed) {
+      activeCritical.lines.push(trimmed);
+    }
+    proseLines.push(trimmed);
+  }
+  if (inFence && fenceLines.length > 0) {
+    const blockContent = fenceLines.map((l) => l.trimEnd()).join("\n").trim();
+    codeBlocks.push({
+      lang: fenceLang,
+      content: blockContent
+    });
+    if (activeCritical && blockContent) {
+      activeCritical.lines.push(blockContent);
+    }
+  }
+  flushCritical();
+  const proseText = proseLines.join("\n");
+  const inlineCodeTokens = [];
+  const inlineCodeRe = /`([^`\n]+)`/g;
+  let inlineMatch;
+  while ((inlineMatch = inlineCodeRe.exec(proseText)) !== null) {
+    inlineCodeTokens.push(inlineMatch[1].trim());
+  }
+  inlineCodeTokens.sort((a, b) => a.localeCompare(b));
+  const normativeCounts = {};
+  const proseWithoutInlineCode = proseText.replace(/`[^`\n]+`/g, " ");
+  for (const term of NORMATIVE_ZH_TERMS) {
+    const count = proseWithoutInlineCode.split(term).length - 1;
+    if (count > 0) normativeCounts[term] = count;
+  }
+  for (const term of NORMATIVE_EN_TERMS) {
+    const escaped = term.replace(/\s+/g, "\\s+");
+    const re = new RegExp(`\\b${escaped}\\b`, "gi");
+    const matches = proseWithoutInlineCode.match(re);
+    if (matches && matches.length > 0) {
+      normativeCounts[term] = matches.length;
+    }
+  }
+  const numericTokens = [];
+  for (const line of proseLines) {
+    const stripped = line.replace(/`[^`\n]+`/g, " ").replace(/^\d+\.\s+/, "");
+    const nums = stripped.match(/\b\d+(?:\.\d+)?\b/g);
+    if (nums) {
+      numericTokens.push(...nums);
+    }
+  }
+  numericTokens.sort((a, b) => a.localeCompare(b));
+  return {
+    headings,
+    codeBlocks,
+    tables,
+    gwtBlockCounts,
+    gwtListItemTotal,
+    acListItemTotal,
+    criticalSections,
+    normativeCounts,
+    numericTokens,
+    inlineCodeTokens
+  };
+}
+function stripCodeCommentsAndWhitespace(code, ext) {
+  const hashComments = HASH_COMMENT_EXTS.has(ext);
+  let out = "";
+  let state = "normal";
+  let lastWasSpace = true;
+  const pushNormalSpace = () => {
+    if (!lastWasSpace) {
+      out += " ";
+      lastWasSpace = true;
+    }
+  };
+  for (let i = 0; i < code.length; i += 1) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (state === "line_comment") {
+      if (ch === "\n") {
+        state = "normal";
+        pushNormalSpace();
+      }
+      continue;
+    }
+    if (state === "block_comment") {
+      if (ch === "*" && next === "/") {
+        state = "normal";
+        pushNormalSpace();
+        i += 1;
+      }
+      continue;
+    }
+    if (state === "single" || state === "double" || state === "template") {
+      out += ch;
+      lastWasSpace = false;
+      if (ch === "\\" && i + 1 < code.length) {
+        out += code[i + 1];
+        i += 1;
+        continue;
+      }
+      if (state === "single" && ch === "'" || state === "double" && ch === '"' || state === "template" && ch === "`") {
+        state = "normal";
+      }
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      state = "line_comment";
+      pushNormalSpace();
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      state = "block_comment";
+      pushNormalSpace();
+      i += 1;
+      continue;
+    }
+    if (hashComments && ch === "#") {
+      state = "line_comment";
+      pushNormalSpace();
+      continue;
+    }
+    if (ch === "'") {
+      state = "single";
+      out += ch;
+      lastWasSpace = false;
+      continue;
+    }
+    if (ch === '"') {
+      state = "double";
+      out += ch;
+      lastWasSpace = false;
+      continue;
+    }
+    if (ch === "`") {
+      state = "template";
+      out += ch;
+      lastWasSpace = false;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushNormalSpace();
+      continue;
+    }
+    out += ch;
+    lastWasSpace = false;
+  }
+  return out.trim();
+}
+function parseStructuredDoc(raw, ext) {
+  if (!raw.trim()) return { ok: true, value: null };
+  try {
+    if (JSON_EXTS.has(ext)) {
+      return { ok: true, value: JSON.parse(raw) };
+    }
+    return { ok: true, value: import_js_yaml3.default.load(raw) ?? null };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+function extractStructuredRelationSubset(doc) {
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    return {};
+  }
+  const out = {};
+  for (const [key, val] of Object.entries(doc)) {
+    if (IDENTITY_FIELDS.has(key) || isRelationField(key) || STRUCTURAL_CONFIG_OR_MATRIX_KEYS.has(key)) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+function classifyArtifactDiff(beforeText, afterText, filePath) {
+  const before = normalizeEol(beforeText);
+  const after = normalizeEol(afterText);
+  const ext = (0, import_node_path5.extname)(filePath).toLowerCase();
+  const signals = {
+    frontmatterIdentityChanged: false,
+    frontmatterRelationsChanged: false,
+    codeAnnotationsChanged: false,
+    headingSkeletonChanged: false,
+    codeOrTableStructureChanged: false,
+    gwtOrCriteriaChanged: false,
+    normativeRulesChanged: false,
+    structuredDataChanged: false
+  };
+  const reasons = [];
+  if (before === after) {
+    return {
+      filePath,
+      classification: "cosmetic_prose",
+      recommendedAction: "auto_refresh_lock",
+      statusBadge: "\u{1F7E2} \u514D\u91CD\u5BA1\u81EA\u52A8\u5237\u9501",
+      reasons: ["\u6587\u4EF6\u5185\u5BB9\u672A\u53D1\u751F\u53D8\u5316"],
+      signals
+    };
+  }
+  const beforeAnnotations = extractTraceabilityAnnotations(before);
+  const afterAnnotations = extractTraceabilityAnnotations(after);
+  if (stableStringify(beforeAnnotations) !== stableStringify(afterAnnotations)) {
+    signals.codeAnnotationsChanged = true;
+    reasons.push("\u8FFD\u6EAF\u6807\u8BB0\uFF08@feature / @scenario / @decision / @entity\uFF09\u53D1\u751F\u53D8\u5316");
+  }
+  if (MARKDOWN_EXTS.has(ext)) {
+    const beforeMd = parseMarkdownParts(before);
+    const afterMd = parseMarkdownParts(after);
+    if (beforeMd.parseFailed || afterMd.parseFailed) {
+      signals.structuredDataChanged = true;
+      reasons.push("Markdown Frontmatter \u89E3\u6790\u5931\u8D25\uFF08\u4FDD\u5B88\u5F52\u4E3A\u5B9E\u8D28\u53D8\u66F4\uFF09");
+      return {
+        filePath,
+        classification: signals.codeAnnotationsChanged ? "structural_relation" : "substantive_semantic",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons,
+        signals
+      };
+    }
+    const beforeFm = extractFrontmatterSubsets(beforeMd.data, filePath);
+    const afterFm = extractFrontmatterSubsets(afterMd.data, filePath);
+    if (stableStringify(beforeFm.identity) !== stableStringify(afterFm.identity)) {
+      signals.frontmatterIdentityChanged = true;
+      reasons.push("Frontmatter \u8EAB\u4EFD\u6216\u72B6\u6001\u5B57\u6BB5\uFF08id/status \u7B49\uFF09\u53D1\u751F\u53D8\u5316");
+    }
+    const beforeBodyRel = extractBodyRelations(beforeMd.body);
+    const afterBodyRel = extractBodyRelations(afterMd.body);
+    if (stableStringify(beforeFm.relations) !== stableStringify(afterFm.relations) || stableStringify(beforeBodyRel) !== stableStringify(afterBodyRel)) {
+      signals.frontmatterRelationsChanged = true;
+      reasons.push("\u4E0A\u4E0B\u6E38\u5173\u8054\u5B57\u6BB5\uFF08related_* / scenarios / depends_on / carried_into \u7B49\uFF09\u53D1\u751F\u53D8\u5316");
+    }
+    if (signals.frontmatterIdentityChanged || signals.frontmatterRelationsChanged || signals.codeAnnotationsChanged) {
+      return {
+        filePath,
+        classification: "structural_relation",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons,
+        signals
+      };
+    }
+    if (stableStringify(beforeFm.otherStructured) !== stableStringify(afterFm.otherStructured)) {
+      signals.structuredDataChanged = true;
+      if ((isSkillDefinitionPath(filePath, beforeMd.data) || isSkillDefinitionPath(filePath, afterMd.data)) && stableStringify(beforeFm.otherStructured.description) !== stableStringify(afterFm.otherStructured.description)) {
+        reasons.push("SKILL.md / agent_skill \u7684 description \u89E6\u53D1\u8DEF\u7531\u5B57\u6BB5\u53D1\u751F\u53D8\u5316");
+      } else {
+        reasons.push("Frontmatter \u7ED3\u6784\u5316\u5B57\u6BB5\u53D1\u751F\u53D8\u5316");
+      }
+    }
+    const beforeStruct = analyzeMarkdownBody(beforeMd.body);
+    const afterStruct = analyzeMarkdownBody(afterMd.body);
+    if (stableStringify(beforeStruct.headings) !== stableStringify(afterStruct.headings)) {
+      signals.headingSkeletonChanged = true;
+      reasons.push("Markdown \u6807\u9898\u5C42\u7EA7\u9AA8\u67B6\u53D1\u751F\u53D8\u5316");
+    }
+    if (stableStringify(beforeStruct.codeBlocks) !== stableStringify(afterStruct.codeBlocks) || stableStringify(beforeStruct.tables) !== stableStringify(afterStruct.tables)) {
+      signals.codeOrTableStructureChanged = true;
+      reasons.push("\u4EE3\u7801\u5757\u6216\u5951\u7EA6\u8868\u683C\u7ED3\u6784\u53D1\u751F\u53D8\u5316");
+    }
+    if (stableStringify(beforeStruct.gwtBlockCounts) !== stableStringify(afterStruct.gwtBlockCounts) || beforeStruct.gwtListItemTotal !== afterStruct.gwtListItemTotal || beforeStruct.acListItemTotal !== afterStruct.acListItemTotal || stableStringify(beforeStruct.criticalSections) !== stableStringify(afterStruct.criticalSections)) {
+      signals.gwtOrCriteriaChanged = true;
+      reasons.push("Given/When/Then\u3001\u9A8C\u6536\u6807\u51C6\u6216\u5173\u952E\u5951\u7EA6\u7AE0\u8282\u5185\u5BB9\u53D1\u751F\u53D8\u5316");
+    }
+    if (stableStringify(beforeStruct.normativeCounts) !== stableStringify(afterStruct.normativeCounts) || stableStringify(beforeStruct.numericTokens) !== stableStringify(afterStruct.numericTokens) || stableStringify(beforeStruct.inlineCodeTokens) !== stableStringify(afterStruct.inlineCodeTokens)) {
+      signals.normativeRulesChanged = true;
+      reasons.push("\u7EA6\u675F\u89C4\u5219\u8BCD\uFF08\u5FC5\u987B/\u7981\u6B62/\u4E0D\u5F97\u7B49\uFF09\u3001\u6570\u503C\u5224\u636E\u6216\u884C\u5185\u5951\u7EA6\u6807\u8BC6\u7B26\u53D1\u751F\u53D8\u5316");
+    }
+    if (signals.headingSkeletonChanged || signals.codeOrTableStructureChanged || signals.gwtOrCriteriaChanged || signals.normativeRulesChanged || signals.structuredDataChanged) {
+      return {
+        filePath,
+        classification: "substantive_semantic",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons,
+        signals
+      };
+    }
+    return {
+      filePath,
+      classification: "cosmetic_prose",
+      recommendedAction: "auto_refresh_lock",
+      statusBadge: "\u{1F7E2} \u514D\u91CD\u5BA1\u81EA\u52A8\u5237\u9501",
+      reasons: ["\u4EC5\u6B63\u6587\u63AA\u8F9E\u6DA6\u8272\u3001\u6807\u70B9\u6216\u6392\u7248\u7A7A\u767D\u8C03\u6574\uFF0C\u8EAB\u4EFD\u3001\u5173\u7CFB\u3001\u9AA8\u67B6\u4E0E\u89C4\u5219\u5224\u636E\u5747\u672A\u6539\u53D8"],
+      signals
+    };
+  }
+  if (YAML_EXTS.has(ext) || JSON_EXTS.has(ext)) {
+    const beforeParsed = parseStructuredDoc(before, ext);
+    const afterParsed = parseStructuredDoc(after, ext);
+    if (!beforeParsed.ok || !afterParsed.ok) {
+      signals.structuredDataChanged = true;
+      reasons.push("\u7ED3\u6784\u5316\u6587\u6863\u8BED\u6CD5\u53D1\u751F\u53D8\u5316\u6216\u89E3\u6790\u5931\u8D25");
+      return {
+        filePath,
+        classification: signals.codeAnnotationsChanged ? "structural_relation" : "substantive_semantic",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons,
+        signals
+      };
+    }
+    const beforeRel = extractStructuredRelationSubset(beforeParsed.value);
+    const afterRel = extractStructuredRelationSubset(afterParsed.value);
+    if (stableStringify(beforeRel) !== stableStringify(afterRel) || signals.codeAnnotationsChanged) {
+      if (stableStringify(beforeRel) !== stableStringify(afterRel)) {
+        signals.frontmatterRelationsChanged = true;
+        reasons.push("\u7ED3\u6784\u5316\u5236\u54C1\u7684\u8EAB\u4EFD\u3001\u72B6\u6001\u3001\u8FB9\u7EA6\u675F\u6216\u5206\u914D\u7ED1\u5B9A\u5B57\u6BB5\u53D1\u751F\u53D8\u5316");
+      }
+      return {
+        filePath,
+        classification: "structural_relation",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons,
+        signals
+      };
+    }
+    if (stableStringify(beforeParsed.value) !== stableStringify(afterParsed.value)) {
+      signals.structuredDataChanged = true;
+      reasons.push("\u7ED3\u6784\u5316\u6570\u636E\u503C\u53D1\u751F\u5B9E\u8D28\u53D8\u66F4");
+      return {
+        filePath,
+        classification: "substantive_semantic",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons,
+        signals
+      };
+    }
+    return {
+      filePath,
+      classification: "cosmetic_prose",
+      recommendedAction: "auto_refresh_lock",
+      statusBadge: "\u{1F7E2} \u514D\u91CD\u5BA1\u81EA\u52A8\u5237\u9501",
+      reasons: ["\u4EC5\u7A7A\u767D\u3001\u7F29\u8FDB\u3001\u6CE8\u91CA\u6216\u5B57\u6BB5\u987A\u5E8F\u8C03\u6574\uFF0C\u89E3\u6790\u540E\u7ED3\u6784\u5B8C\u5168\u4E00\u81F4"],
+      signals
+    };
+  }
+  if (CODE_EXTS.has(ext)) {
+    if (signals.codeAnnotationsChanged) {
+      return {
+        filePath,
+        classification: "structural_relation",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons,
+        signals
+      };
+    }
+    if (stripCodeCommentsAndWhitespace(before, ext) !== stripCodeCommentsAndWhitespace(after, ext)) {
+      signals.structuredDataChanged = true;
+      reasons.push("\u4EE3\u7801\u903B\u8F91\u6216\u53EF\u6267\u884C\u7B26\u53F7\u53D1\u751F\u53D8\u5316");
+      return {
+        filePath,
+        classification: "substantive_semantic",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons,
+        signals
+      };
+    }
+    return {
+      filePath,
+      classification: "cosmetic_prose",
+      recommendedAction: "auto_refresh_lock",
+      statusBadge: "\u{1F7E2} \u514D\u91CD\u5BA1\u81EA\u52A8\u5237\u9501",
+      reasons: ["\u4EC5\u4EE3\u7801\u6CE8\u91CA\u6587\u5B57\u6216\u7A7A\u767D\u683C\u5F0F\u8C03\u6574\uFF0C\u53EF\u6267\u884C\u7B26\u53F7\u672A\u53D8"],
+      signals
+    };
+  }
+  if (signals.codeAnnotationsChanged) {
+    return {
+      filePath,
+      classification: "structural_relation",
+      recommendedAction: "sync_downstream",
+      statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+      reasons,
+      signals
+    };
+  }
+  signals.structuredDataChanged = true;
+  reasons.push(`\u672A\u77E5\u6216\u672A\u5EFA\u6A21\u6269\u5C55\u540D\uFF08${ext || "(\u65E0\u6269\u5C55\u540D)"}\uFF09\u53D1\u751F\u5185\u5BB9\u53D8\u66F4\uFF0C\u6309\u4FDD\u5B88\u539F\u5219\u5F52\u4E3A\u5B9E\u8D28\u53D8\u66F4`);
+  return {
+    filePath,
+    classification: "substantive_semantic",
+    recommendedAction: "sync_downstream",
+    statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+    reasons,
+    signals
+  };
+}
+function getLayerRank(type) {
+  return LAYER_RANK[type] ?? 3;
+}
+function isDownstreamTransition(currentUid, edge2) {
+  const fromType = edge2.from.split(":")[0] ?? "";
+  const toType = edge2.to.split(":")[0] ?? "";
+  if (edge2.to === currentUid) {
+    if (edge2.kind === "verifies" || edge2.kind === "implements" || edge2.kind === "depends_on" || edge2.kind === "derives-from" || edge2.kind === "decomposes" || edge2.kind === "supersedes" || edge2.kind === "partial-supersedes") {
+      return edge2.from;
+    }
+    if (edge2.kind === "covers") {
+      if (fromType.includes("matrix")) return edge2.from;
+      return void 0;
+    }
+    if (edge2.kind === "references") {
+      if (getLayerRank(fromType) >= getLayerRank(toType)) {
+        return edge2.from;
+      }
+      return void 0;
+    }
+  }
+  if (edge2.from === currentUid) {
+    if (edge2.kind === "covers") {
+      if (!fromType.includes("matrix")) return edge2.to;
+      return void 0;
+    }
+    if (edge2.kind === "references") {
+      if (getLayerRank(toType) > getLayerRank(fromType)) {
+        return edge2.to;
+      }
+      return void 0;
+    }
+  }
+  return void 0;
+}
+function collectDownstreamNodes(seedUids, graph, includeDirectStructuralNeighbors) {
+  if (seedUids.length === 0) return [];
+  const nodeByUid = new Map(graph.nodes.map((node) => [node.uid, node]));
+  const seedSet = new Set(seedUids);
+  const visited = new Set(seedUids);
+  const queue = seedUids.map((uid) => ({
+    uid,
+    rootVia: uid
+  }));
+  const downstreamMap = /* @__PURE__ */ new Map();
+  const recordDownstream = (targetUid, viaUid, edgeKind) => {
+    if (seedSet.has(targetUid)) return;
+    const targetNode = nodeByUid.get(targetUid);
+    if (!targetNode) return;
+    let entry = downstreamMap.get(targetUid);
+    if (!entry) {
+      entry = { node: targetNode, via: /* @__PURE__ */ new Set(), edgeKinds: /* @__PURE__ */ new Set() };
+      downstreamMap.set(targetUid, entry);
+    }
+    entry.via.add(viaUid);
+    entry.edgeKinds.add(edgeKind);
+  };
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const edge2 of graph.edges) {
+      const nextUid = isDownstreamTransition(current.uid, edge2);
+      if (nextUid && !seedSet.has(nextUid)) {
+        recordDownstream(nextUid, current.rootVia, edge2.kind);
+        if (!visited.has(nextUid)) {
+          visited.add(nextUid);
+          queue.push({ uid: nextUid, rootVia: current.rootVia, viaEdgeKind: edge2.kind });
+        }
+      }
+    }
+  }
+  if (includeDirectStructuralNeighbors) {
+    for (const seedUid of seedUids) {
+      for (const edge2 of graph.edges) {
+        if (edge2.from === seedUid && !seedSet.has(edge2.to)) {
+          recordDownstream(edge2.to, seedUid, edge2.kind);
+        } else if (edge2.to === seedUid && !seedSet.has(edge2.from)) {
+          recordDownstream(edge2.from, seedUid, edge2.kind);
+        }
+      }
+    }
+  }
+  return [...downstreamMap.values()].sort((a, b) => a.node.uid.localeCompare(b.node.uid)).map((entry) => ({
+    uid: entry.node.uid,
+    type: entry.node.type,
+    code: entry.node.code,
+    title: entry.node.title,
+    path: entry.node.path,
+    via: [...entry.via].sort((a, b) => a.localeCompare(b)),
+    edgeKinds: [...entry.edgeKinds].sort((a, b) => a.localeCompare(b)),
+    statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65"
+  }));
+}
+async function tryGitShow(root, refSpec) {
+  try {
+    const { stdout } = await execFileAsync2("git", ["show", refSpec], {
+      cwd: root,
+      maxBuffer: 16 * 1024 * 1024
+    });
+    return stdout;
+  } catch {
+    return null;
+  }
+}
+async function tryReadDiskFile(root, relPath) {
+  try {
+    return await (0, import_promises5.readFile)((0, import_node_path5.join)(root, relPath), "utf-8");
+  } catch {
+    return null;
+  }
+}
+async function resolveGitMergeBase(root, base) {
+  try {
+    const { stdout } = await execFileAsync2("git", ["merge-base", base, "HEAD"], { cwd: root });
+    const trimmed = stdout.trim();
+    return trimmed || base;
+  } catch {
+    return base;
+  }
+}
+function validateGitBaseRef(base) {
+  const trimmed = base.trim();
+  if (!trimmed) {
+    throw new Error("--base requires a non-empty git ref.");
+  }
+  if (trimmed.startsWith("-") || /[\x00-\x1f\x7f\s]/.test(trimmed)) {
+    throw new Error(`Invalid git base ref: ${base}`);
+  }
+  return trimmed;
+}
+async function loadSchemaOrDefault(root, provided) {
+  if (provided) return provided;
+  try {
+    return await loadConfig(root);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes("required configuration is missing")) {
+      return DEFAULT_SCHEMA;
+    }
+    throw error;
+  }
+}
+function normalizeExplicitTriagePaths(root, paths) {
+  const normalized = paths.map((input) => {
+    const value = input.trim();
+    if (!value) return "";
+    const absolutePath = (0, import_node_path5.isAbsolute)(value) ? (0, import_node_path5.normalize)(value) : (0, import_node_path5.resolve)(root, value);
+    const projectRelative = (0, import_node_path5.relative)(root, absolutePath);
+    const result = projectRelative.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (result === ".." || result.startsWith("../") || result.startsWith("/")) {
+      throw new Error(`Triage path is outside project root: ${input}`);
+    }
+    return result;
+  }).filter(Boolean);
+  return [...new Set(normalized)].sort((left, right) => left.localeCompare(right));
+}
+function extractDeletedArtifactSeedUids(relPath, beforeText, schema, graph) {
+  const seeds = /* @__PURE__ */ new Set();
+  const ext = (0, import_node_path5.extname)(relPath).toLowerCase();
+  const matchedTypes = matchConfiguredArtifactTypes(relPath, schema);
+  const candidateIds = /* @__PURE__ */ new Set();
+  if (MARKDOWN_EXTS.has(ext)) {
+    const parsed = parseMarkdownParts(beforeText);
+    for (const idKey of ["id", "uid", "code"]) {
+      const val = parsed.data[idKey];
+      if (typeof val === "string" && val.trim()) {
+        candidateIds.add(val.trim());
+      }
+    }
+    const headingIdMatch = /^#{1,3}\s+([A-Za-z0-9._-]+)\s*[:：]/m.exec(parsed.body);
+    if (headingIdMatch?.[1]) {
+      candidateIds.add(headingIdMatch[1].trim());
+    }
+  } else if (JSON_EXTS.has(ext) || YAML_EXTS.has(ext)) {
+    const parsed = parseStructuredDoc(beforeText, ext);
+    if (parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)) {
+      const record = parsed.value;
+      for (const typeName of matchedTypes) {
+        const idField = schema.types[typeName]?.idField;
+        if (idField && typeof record[idField] === "string" && record[idField].trim()) {
+          candidateIds.add(record[idField].trim());
+        }
+      }
+      if (typeof record.id === "string" && record.id.trim()) {
+        candidateIds.add(record.id.trim());
+      }
+    }
+  }
+  for (const typeName of matchedTypes) {
+    if (typeName === "test") {
+      seeds.add(`test:${relPath}`);
+      seeds.add(`implementation:${relPath}`);
+    }
+    for (const id of candidateIds) {
+      if (id.includes(":")) {
+        seeds.add(id);
+      } else {
+        seeds.add(`${typeName}:${id}`);
+      }
+    }
+  }
+  for (const edge2 of graph.edges) {
+    if (edge2.sourcePath === relPath) {
+      seeds.add(edge2.from);
+    }
+    for (const id of candidateIds) {
+      if (edge2.to === id || edge2.to.endsWith(`:${id}`)) {
+        seeds.add(edge2.to);
+      }
+      if (edge2.from === id || edge2.from.endsWith(`:${id}`)) {
+        seeds.add(edge2.from);
+      }
+    }
+  }
+  return [...seeds].sort((a, b) => a.localeCompare(b));
+}
+async function triageRepositoryChanges(options) {
+  const absoluteRoot = (0, import_node_path5.resolve)(options.root);
+  const mode = options.mode ?? (options.staged ? "staged" : options.base ? "base" : options.paths ? "paths" : "worktree");
+  if (options.staged && options.base) {
+    throw new Error("Choose either staged or base mode, not both.");
+  }
+  let baseRef;
+  let changedPaths;
+  let untrackedSet = /* @__PURE__ */ new Set();
+  if (mode === "paths") {
+    changedPaths = normalizeExplicitTriagePaths(absoluteRoot, options.paths ?? []);
+  } else if (mode === "base") {
+    baseRef = validateGitBaseRef(options.base ?? "");
+    const gitRes = await collectChangedPaths(absoluteRoot, { mode: "base", base: baseRef });
+    changedPaths = gitRes.changedPaths;
+  } else if (mode === "staged") {
+    const gitRes = await collectChangedPaths(absoluteRoot, { mode: "staged" });
+    changedPaths = gitRes.changedPaths;
+  } else {
+    const gitRes = await collectChangedPaths(absoluteRoot, { mode: "worktree" });
+    changedPaths = gitRes.changedPaths;
+    try {
+      const { stdout } = await execFileAsync2(
+        "git",
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        { cwd: absoluteRoot }
+      );
+      untrackedSet = new Set(stdout.split("\0").filter(Boolean));
+    } catch {
+      untrackedSet = /* @__PURE__ */ new Set();
+    }
+  }
+  const schema = await loadSchemaOrDefault(absoluteRoot, options.schema);
+  const graph = options.graph ?? await scanArtifacts(absoluteRoot, schema);
+  const mergeBase = mode === "base" && baseRef ? await resolveGitMergeBase(absoluteRoot, baseRef) : void 0;
+  const files = [];
+  const aggregatedDownstream = /* @__PURE__ */ new Map();
+  for (const relPath of changedPaths) {
+    let beforeText = null;
+    let afterText = null;
+    if (mode === "staged") {
+      beforeText = await tryGitShow(absoluteRoot, `HEAD:${relPath}`);
+      afterText = await tryGitShow(absoluteRoot, `:${relPath}`);
+    } else if (mode === "base") {
+      beforeText = await tryGitShow(absoluteRoot, `${mergeBase}:${relPath}`);
+      afterText = await tryGitShow(absoluteRoot, `HEAD:${relPath}`);
+    } else if (mode === "paths") {
+      beforeText = await tryGitShow(absoluteRoot, `HEAD:${relPath}`);
+      afterText = await tryReadDiskFile(absoluteRoot, relPath);
+    } else {
+      if (!untrackedSet.has(relPath)) {
+        beforeText = await tryGitShow(absoluteRoot, `:0:${relPath}`) ?? await tryGitShow(absoluteRoot, `HEAD:${relPath}`);
+      }
+      afterText = await tryReadDiskFile(absoluteRoot, relPath);
+    }
+    const changeStatus = untrackedSet.has(relPath) ? "untracked" : beforeText === null && afterText !== null ? "added" : beforeText !== null && afterText === null ? "deleted" : "modified";
+    let classification = classifyArtifactDiff(beforeText, afterText, relPath);
+    if (changeStatus === "deleted" && classification.classification === "cosmetic_prose" && beforeText && beforeText.trim().length > 0) {
+      classification = {
+        ...classification,
+        classification: "substantive_semantic",
+        recommendedAction: "sync_downstream",
+        statusBadge: "\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65",
+        reasons: [...classification.reasons, "\u6587\u4EF6\u5DF2\u88AB\u5220\u9664\uFF0C\u4E0B\u6E38\u4F9D\u8D56\u9700\u540C\u6B65\u590D\u6838"]
+      };
+    }
+    const directNodeUids = [
+      ...new Set(
+        graph.nodes.filter((node) => node.path === relPath).map((node) => node.uid)
+      )
+    ].sort((a, b) => a.localeCompare(b));
+    const seedUids = [...directNodeUids];
+    if (seedUids.length === 0) {
+      if (changeStatus === "deleted" && beforeText !== null) {
+        seedUids.push(...extractDeletedArtifactSeedUids(relPath, beforeText, schema, graph));
+      } else {
+        for (const edge2 of graph.edges) {
+          if (edge2.sourcePath === relPath) {
+            seedUids.push(edge2.from);
+          }
+        }
+      }
+    }
+    const downstreamSyncRequired = classification.classification === "cosmetic_prose" ? [] : collectDownstreamNodes(
+      [...new Set(seedUids)],
+      graph,
+      classification.classification === "structural_relation" || changeStatus === "deleted"
+    );
+    for (const item of downstreamSyncRequired) {
+      const existing = aggregatedDownstream.get(item.uid);
+      if (existing) {
+        existing.via = [.../* @__PURE__ */ new Set([...existing.via, ...item.via])].sort((a, b) => a.localeCompare(b));
+        existing.edgeKinds = [.../* @__PURE__ */ new Set([...existing.edgeKinds, ...item.edgeKinds])].sort((a, b) => a.localeCompare(b));
+      } else {
+        aggregatedDownstream.set(item.uid, { ...item, via: [...item.via], edgeKinds: [...item.edgeKinds] });
+      }
+    }
+    files.push({
+      ...classification,
+      changeStatus,
+      directNodeUids,
+      downstreamSyncRequired
+    });
+  }
+  const cosmeticProseFiles = files.filter((f) => f.classification === "cosmetic_prose");
+  const substantiveFiles = files.filter((f) => f.classification === "substantive_semantic");
+  const structuralFiles = files.filter((f) => f.classification === "structural_relation");
+  const downstreamList = [...aggregatedDownstream.values()].sort((a, b) => a.uid.localeCompare(b.uid));
+  return {
+    schemaVersion: "1.0",
+    root: absoluteRoot,
+    mode,
+    ...baseRef ? { base: baseRef } : {},
+    files,
+    summary: {
+      totalChangedFiles: files.length,
+      cosmeticProseCount: cosmeticProseFiles.length,
+      substantiveSemanticCount: substantiveFiles.length,
+      structuralRelationCount: structuralFiles.length,
+      autoRefreshLockFiles: cosmeticProseFiles.map((f) => f.filePath),
+      downstreamSyncRequiredCount: downstreamList.length
+    },
+    downstreamSyncRequired: downstreamList,
+    writes: "none"
+  };
+}
+function renderRepositoryChangeTriageMarkdown(report) {
+  const lines = [
+    "# Semantic Change Triage",
+    "",
+    `- Root: \`${report.root}\``,
+    `- Mode: \`${report.mode}\`${report.base ? ` (base \`${report.base}\`)` : ""}`,
+    `- Total changed files: ${report.summary.totalChangedFiles}`,
+    `- cosmetic_prose (\u{1F7E2} \u514D\u91CD\u5BA1\u81EA\u52A8\u5237\u9501): ${report.summary.cosmeticProseCount}`,
+    `- substantive_semantic (\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65): ${report.summary.substantiveSemanticCount}`,
+    `- structural_relation (\u{1F7E0} \u5F85\u589E\u91CF\u540C\u6B65): ${report.summary.structuralRelationCount}`,
+    `- Downstream sync required nodes: ${report.summary.downstreamSyncRequiredCount}`,
+    ""
+  ];
+  if (report.files.length > 0) {
+    lines.push("## File Classifications");
+    for (const file of report.files) {
+      lines.push(
+        `- \`${file.filePath}\` [${file.changeStatus}] \u2192 \`${file.classification}\` (${file.statusBadge}; action: \`${file.recommendedAction}\`) \u2014 ${file.reasons.join("\uFF1B")}`
+      );
+    }
+    lines.push("");
+  }
+  if (report.downstreamSyncRequired.length > 0) {
+    lines.push("## Downstream Sync Required");
+    for (const item of report.downstreamSyncRequired) {
+      lines.push(
+        `- ${item.statusBadge} \`${item.uid}\` (\`${item.path}\`) \u2190 via ${item.via.map((v) => `\`${v}\``).join(", ")} [${item.edgeKinds.join(", ")}]`
+      );
+    }
+    lines.push("");
+  }
+  return `${lines.join("\n")}
+`;
+}
+var import_js_yaml3, import_node_child_process2, import_promises5, import_node_path5, import_node_util2, execFileAsync2, IDENTITY_FIELDS, RELATION_FIELDS, STRUCTURAL_CONFIG_OR_MATRIX_KEYS, NORMATIVE_ZH_TERMS, NORMATIVE_EN_TERMS, GWT_MARKER_RE, BODY_RELATION_LINE_RE, ANNOTATION_RE, MARKDOWN_EXTS, YAML_EXTS, JSON_EXTS, CODE_EXTS, HASH_COMMENT_EXTS, CRITICAL_SECTION_HEADING_RE, LAYER_RANK;
+var init_semantic_change_triage = __esm({
+  "src/semantic-change-triage.ts"() {
+    "use strict";
+    import_js_yaml3 = __toESM(require("js-yaml"), 1);
+    import_node_child_process2 = require("child_process");
+    import_promises5 = require("fs/promises");
+    import_node_path5 = require("path");
+    import_node_util2 = require("util");
+    init_index();
+    init_git_changes();
+    execFileAsync2 = (0, import_node_util2.promisify)(import_node_child_process2.execFile);
+    IDENTITY_FIELDS = /* @__PURE__ */ new Set([
+      "id",
+      "uid",
+      "code",
+      "status",
+      "type",
+      "requirement_level",
+      "demand_kind",
+      "disposition",
+      "mergedInto",
+      "scope",
+      "test_batch"
+    ]);
+    RELATION_FIELDS = /* @__PURE__ */ new Set([
+      "scenarios",
+      "features",
+      "decisions",
+      "design_docs",
+      "depends_on",
+      "parent_requirement",
+      "derived_from",
+      "carried_into",
+      "supersedes",
+      "partial-supersedes",
+      "supersedes_sections",
+      "evidence",
+      "change-target",
+      "allocations",
+      "bindings",
+      "upstreamPortfolio",
+      "target_project",
+      "target_ref",
+      "target_version",
+      "ac_coverage",
+      "batches",
+      "\u8986\u76D6\u573A\u666F",
+      "\u8986\u76D6\u529F\u80FD",
+      "\u5173\u8054\u529F\u80FD",
+      "\u5173\u8054\u573A\u666F",
+      "\u5173\u8054\u51B3\u7B56",
+      "\u5173\u8054\u5B9E\u4F53"
+    ]);
+    STRUCTURAL_CONFIG_OR_MATRIX_KEYS = /* @__PURE__ */ new Set([
+      "types",
+      "allowedEdges",
+      "forbiddenEdges",
+      "idPatterns",
+      "relationFields",
+      "relationSemantics",
+      "statuses",
+      "profilePacks",
+      "items",
+      "allocations",
+      "bindings",
+      "locks",
+      "artifactRelations",
+      "assetLocks",
+      "sourceUid",
+      "targetUid",
+      "localUid",
+      "upstreamUid"
+    ]);
+    NORMATIVE_ZH_TERMS = [
+      "\u5931\u8D25\u5173\u95ED",
+      "\u4EC5\u5141\u8BB8",
+      "\u4E0D\u8D85\u8FC7",
+      "\u4E0D\u5C11\u4E8E",
+      "\u4E0D\u4F4E\u4E8E",
+      "\u5FC5\u987B",
+      "\u7981\u6B62",
+      "\u4E0D\u5F97",
+      "\u4E0D\u53EF",
+      "\u4E25\u7981",
+      "\u5E94\u5F53",
+      "\u4E0D\u80FD",
+      "\u53EA\u80FD",
+      "\u81F3\u5C11",
+      "\u81F3\u591A",
+      "\u62D2\u7EDD",
+      "\u963B\u65AD",
+      "\u975E\u96F6",
+      "\u4EC5\u9650",
+      "\u53EA\u8BFB",
+      "\u53EF\u5199",
+      "\u5141\u8BB8",
+      "\u5FC5\u586B",
+      "\u53EF\u9009",
+      "\u9ED8\u8BA4",
+      "\u4EC5"
+    ];
+    NORMATIVE_EN_TERMS = [
+      "must not",
+      "shall not",
+      "fail closed",
+      "non-zero",
+      "must",
+      "shall",
+      "forbidden",
+      "prohibited",
+      "required",
+      "never",
+      "reject"
+    ];
+    GWT_MARKER_RE = /^(?:[-*+]\s+|\d+\.\s+)?(?:\*{1,2})?(前提条件|前置条件|触发动作|触发条件|预期结果|验收标准|验收条件|Given|When|Then|And|Acceptance Criteria)(?:\*{1,2})?(?:\s*[:：]|$)/i;
+    BODY_RELATION_LINE_RE = /^(?:\*{1,2})?(关联功能|关联场景|关联决策|关联实体|覆盖场景|覆盖功能)(?:\*{1,2})?\s*[:：]\s*(.+)$/;
+    ANNOTATION_RE = /@(feature|scenario|decision|entity|api_contract)\s+([A-Za-z0-9_.:-]+)/g;
+    MARKDOWN_EXTS = /* @__PURE__ */ new Set([".md", ".markdown", ".mdx"]);
+    YAML_EXTS = /* @__PURE__ */ new Set([".yaml", ".yml"]);
+    JSON_EXTS = /* @__PURE__ */ new Set([".json"]);
+    CODE_EXTS = /* @__PURE__ */ new Set([
+      ".ts",
+      ".tsx",
+      ".js",
+      ".jsx",
+      ".mjs",
+      ".cjs",
+      ".py",
+      ".java",
+      ".go",
+      ".rs",
+      ".sh",
+      ".bash",
+      ".zsh",
+      ".rb",
+      ".css"
+    ]);
+    HASH_COMMENT_EXTS = /* @__PURE__ */ new Set([".py", ".sh", ".bash", ".zsh", ".rb"]);
+    CRITICAL_SECTION_HEADING_RE = /^(?:(?:\d+(?:\.\d+)*[.\s、]+)|(?:[一二三四五六七八九十]+[、.\s]+))?(?:验收标准|验收条件|直接验收场景|完成判据|遵守什么确定性边界|怎样算验收通过|输入契约|输出契约|权限边界|范围边界|门禁规则|不变量|acceptance\s+criteria|前提条件|前置条件|触发动作|触发条件|预期结果|given|when|then|适用场景与不做边界|核心对象与输入输出契约|AI\s*首轮自审清单与完成判据)(?:\s*[:：]|$)/i;
+    LAYER_RANK = {
+      requirement: 0,
+      user_story: 1,
+      domain_model: 1,
+      entity: 1,
+      business_process: 1,
+      cost_model: 1,
+      feature: 2,
+      scenario: 3,
+      spec: 3,
+      decision: 3,
+      design: 4,
+      api_contract: 4,
+      ui_contract: 4,
+      cli_contract: 4,
+      ipc_contract: 4,
+      data_contract: 4,
+      hook_policy: 4,
+      prompt_packet: 4,
+      implementation: 5,
+      agent_skill: 5,
+      test: 6,
+      skill_test_plan: 6,
+      e2e_test: 6,
+      e2e_registry: 6,
+      traceability_matrix: 6,
+      "traceability-matrix-v2": 6,
+      "rule-golden-cases": 6,
+      "test-strategy": 6
+    };
+  }
+});
+
 // src/impact.ts
 async function computeImpact(root, options = {}) {
-  const absoluteRoot = (0, import_node_path4.resolve)(root);
+  const absoluteRoot = (0, import_node_path6.resolve)(root);
   const mode = options.mode ?? "worktree";
   if (mode === "base" && !options.base) throw new Error("Impact mode base requires a base ref.");
   if (mode === "paths" && !options.paths) throw new Error("Impact mode paths requires paths.");
@@ -3060,6 +5332,14 @@ async function computeImpact(root, options = {}) {
   const graphControlPaths = changedPaths.filter(isGraphControlPath);
   const scopedUnresolvedPaths = changedPaths.filter((path) => !isGraphControlPath(path) && matchesConfiguredArtifactPath(path, schema) && !mappedPaths.has(path));
   const unmappedPaths = changedPaths.filter((path) => !isGraphControlPath(path) && !matchesConfiguredArtifactPath(path, schema));
+  const triage = options.triage ? await triageRepositoryChanges({
+    root: absoluteRoot,
+    mode,
+    ...mode === "base" && options.base ? { base: options.base } : {},
+    ...mode === "paths" ? { paths: changedPaths } : {},
+    schema,
+    graph
+  }) : void 0;
   return {
     schemaVersion: "1.0",
     root: absoluteRoot,
@@ -3072,6 +5352,7 @@ async function computeImpact(root, options = {}) {
     scopedUnresolvedPaths,
     graphControlPaths,
     unmappedPaths,
+    ...triage ? { triage } : {},
     writes: "none"
   };
 }
@@ -3098,15 +5379,19 @@ function renderImpactMarkdown(report) {
     ...report.unmappedPaths.map((path) => `- outside configured scan scope: \`${path}\``),
     ""
   ];
-  return `${lines.join("\n")}
+  const baseMarkdown = `${lines.join("\n")}
 `;
+  if (!report.triage) {
+    return baseMarkdown;
+  }
+  return `${baseMarkdown}${renderRepositoryChangeTriageMarkdown(report.triage)}`;
 }
 function normalizeExplicitPaths(root, paths) {
   const normalized = paths.map((input) => {
     const value = input.trim();
     if (!value) return "";
-    const absolutePath = (0, import_node_path4.isAbsolute)(value) ? (0, import_node_path4.normalize)(value) : (0, import_node_path4.resolve)(root, value);
-    const projectRelative = (0, import_node_path4.relative)(root, absolutePath);
+    const absolutePath = (0, import_node_path6.isAbsolute)(value) ? (0, import_node_path6.normalize)(value) : (0, import_node_path6.resolve)(root, value);
+    const projectRelative = (0, import_node_path6.relative)(root, absolutePath);
     const result = projectRelative.replace(/\\/g, "/").replace(/^\.\//, "");
     if (result === ".." || result.startsWith("../") || result.startsWith("/")) {
       throw new Error(`Impact path is outside project root: ${input}`);
@@ -3131,20 +5416,21 @@ function toEdgeRef(candidate) {
     ...candidate.attrs ? { attrs: candidate.attrs } : {}
   };
 }
-var import_node_path4;
+var import_node_path6;
 var init_impact = __esm({
   "src/impact.ts"() {
     "use strict";
-    import_node_path4 = require("path");
+    import_node_path6 = require("path");
     init_index();
     init_git_changes();
     init_versioned_traceability();
+    init_semantic_change_triage();
   }
 });
 
 // src/coverage.ts
 async function computeCoverageBoundary(root, opts = {}) {
-  const absoluteRoot = (0, import_node_path5.resolve)(root);
+  const absoluteRoot = (0, import_node_path7.resolve)(root);
   const schema = opts.schema ?? await loadConfig(absoluteRoot);
   const graph = await scanArtifacts(absoluteRoot, schema);
   const issues = validateGraph(graph, schema);
@@ -3247,11 +5533,11 @@ function renderCoverageBoundaryMarkdown(report) {
 function normalizeInputList(input) {
   return [...new Set(input.map((item) => item.trim().replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean))].sort((left, right) => left.localeCompare(right));
 }
-var import_node_path5;
+var import_node_path7;
 var init_coverage = __esm({
   "src/coverage.ts"() {
     "use strict";
-    import_node_path5 = require("path");
+    import_node_path7 = require("path");
     init_index();
     init_impact();
     init_versioned_traceability();
@@ -3817,14 +6103,14 @@ async function auditSingleTarget(target, graph, options) {
       const fmt = options.format ?? "markdown";
       const ext = fmt === "json" ? "json" : "md";
       const filename = `${target.type}-${target.id}.packet.${ext}`;
-      const outPath = (0, import_node_path6.join)(options.outDir, filename);
+      const outPath = (0, import_node_path8.join)(options.outDir, filename);
       let content;
       if (fmt === "json") {
         content = JSON.stringify(packet, null, 2) + "\n";
       } else {
         content = renderPacketMarkdown(packet);
       }
-      await (0, import_promises4.writeFile)(outPath, content, "utf-8");
+      await (0, import_promises6.writeFile)(outPath, content, "utf-8");
       entry.outputPath = outPath;
     }
   } catch (error) {
@@ -3845,7 +6131,7 @@ async function auditPackets(root, targets, options, graph) {
     }
   }
   if (options.outDir) {
-    await (0, import_promises4.mkdir)(options.outDir, { recursive: true });
+    await (0, import_promises6.mkdir)(options.outDir, { recursive: true });
   }
   const sampleSet = options.sampleTargets ? new Set(options.sampleTargets) : null;
   const sampleOutputPaths = [];
@@ -3897,8 +6183,8 @@ async function auditPackets(root, targets, options, graph) {
     ...isCompact ? { summaryDetail: "compact", countsByType } : {}
   };
   if (options.outDir) {
-    const summaryPath = (0, import_node_path6.join)(options.outDir, "summary.json");
-    await (0, import_promises4.writeFile)(summaryPath, JSON.stringify(summary, null, 2) + "\n", "utf-8");
+    const summaryPath = (0, import_node_path8.join)(options.outDir, "summary.json");
+    await (0, import_promises6.writeFile)(summaryPath, JSON.stringify(summary, null, 2) + "\n", "utf-8");
   }
   return summary;
 }
@@ -3924,14 +6210,14 @@ async function discoverAndAuditPackets(root, options) {
     universalBaseline: effectiveBaseline
   }, graph);
 }
-var import_promises4, import_node_path6, VALID_TYPES, VALID_TYPES_LABEL;
+var import_promises6, import_node_path8, VALID_TYPES, VALID_TYPES_LABEL;
 var init_packet_audit = __esm({
   "src/packet-audit.ts"() {
     "use strict";
     init_index();
     init_packet_validator();
-    import_promises4 = require("fs/promises");
-    import_node_path6 = require("path");
+    import_promises6 = require("fs/promises");
+    import_node_path8 = require("path");
     VALID_TYPES = new Set(VALID_PACKET_TARGET_TYPES);
     VALID_TYPES_LABEL = VALID_PACKET_TARGET_TYPES.join(", ");
   }
@@ -4285,7 +6571,7 @@ function createInstallBoundBindingLoader(installBase) {
   return () => (0, import_node_module.createRequire)(installBase)("better-sqlite3");
 }
 function defaultBindingLoaderImpl() {
-  const base = typeof __filename === "string" ? __filename : import_meta.url;
+  const base = typeof __filename === "string" ? __filename : import_meta2.url;
   return (0, import_node_module.createRequire)(base)("better-sqlite3");
 }
 function defaultBindingLoader() {
@@ -4405,10 +6691,10 @@ function buildNativeBindingSuccessDiagnostic(probeContext) {
   };
 }
 function findPackageRoot(anchorFile) {
-  let dir = (0, import_node_path7.dirname)(anchorFile);
+  let dir = (0, import_node_path9.dirname)(anchorFile);
   for (; ; ) {
-    if ((0, import_node_fs2.existsSync)((0, import_node_path7.join)(dir, "package.json"))) return dir;
-    const parent = (0, import_node_path7.dirname)(dir);
+    if ((0, import_node_fs3.existsSync)((0, import_node_path9.join)(dir, "package.json"))) return dir;
+    const parent = (0, import_node_path9.dirname)(dir);
     if (parent === dir) return void 0;
     dir = parent;
   }
@@ -4424,29 +6710,29 @@ function abiPrebuiltHint(detail) {
   return match ? `\uFF1Bprebuilt \u76EE\u6807 NODE_MODULE_VERSION=${match[1]}` : "";
 }
 function betterSqlite3PackagePresent(root) {
-  const direct = (0, import_node_path7.join)(root, "node_modules", "better-sqlite3", "package.json");
-  if ((0, import_node_fs2.existsSync)(direct)) return true;
-  const pnpmDir = (0, import_node_path7.join)(root, "node_modules", ".pnpm");
+  const direct = (0, import_node_path9.join)(root, "node_modules", "better-sqlite3", "package.json");
+  if ((0, import_node_fs3.existsSync)(direct)) return true;
+  const pnpmDir = (0, import_node_path9.join)(root, "node_modules", ".pnpm");
   let entries;
   try {
-    entries = (0, import_node_fs2.readdirSync)(pnpmDir);
+    entries = (0, import_node_fs3.readdirSync)(pnpmDir);
   } catch {
     return false;
   }
   return entries.some((entry) => {
     if (!entry.startsWith("better-sqlite3@")) return false;
-    return (0, import_node_fs2.existsSync)((0, import_node_path7.join)(pnpmDir, entry, "node_modules", "better-sqlite3", "package.json"));
+    return (0, import_node_fs3.existsSync)((0, import_node_path9.join)(pnpmDir, entry, "node_modules", "better-sqlite3", "package.json"));
   });
 }
-var import_node_fs2, import_node_module, import_node_path7, import_node_url, import_meta, PNPM_ALLOW_BUILDS_SNIPPET;
+var import_node_fs3, import_node_module, import_node_path9, import_node_url2, import_meta2, PNPM_ALLOW_BUILDS_SNIPPET;
 var init_native_binding_diagnostics = __esm({
   "src/native-binding-diagnostics.ts"() {
     "use strict";
-    import_node_fs2 = require("fs");
+    import_node_fs3 = require("fs");
     import_node_module = require("module");
-    import_node_path7 = require("path");
-    import_node_url = require("url");
-    import_meta = {};
+    import_node_path9 = require("path");
+    import_node_url2 = require("url");
+    import_meta2 = {};
     PNPM_ALLOW_BUILDS_SNIPPET = "pnpm-workspace.yaml:\nallowBuilds:\n  better-sqlite3: true";
   }
 });
@@ -4458,7 +6744,7 @@ async function resolveArtifactGraphCli(root, options = {}) {
   const candidates = [
     {
       source: "node_modules",
-      path: (0, import_node_path8.join)(root, "node_modules/.bin/artifact-graph"),
+      path: (0, import_node_path10.join)(root, "node_modules/.bin/artifact-graph"),
       exists: false
     },
     {
@@ -4491,8 +6777,8 @@ async function resolveArtifactGraphCli(root, options = {}) {
 }
 async function doctorArtifactChain(root, options = {}) {
   const cli = await resolveArtifactGraphCli(root, options);
-  const configPath = (0, import_node_path8.join)(root, "artifact-graph.config.yaml");
-  const lockPath = (0, import_node_path8.join)(root, VERSION_LOCK_PATH);
+  const configPath = (0, import_node_path10.join)(root, "artifact-graph.config.yaml");
+  const lockPath = (0, import_node_path10.join)(root, VERSION_LOCK_PATH);
   const supportedCommands = cli.path ? await detectSupportedCommands(cli.path) : [];
   const nodeCompatible = isNodeCompatible(process.versions.node);
   const pnpmVersion = await detectPnpmVersion();
@@ -4526,6 +6812,20 @@ async function doctorArtifactChain(root, options = {}) {
       loadConfigMessages.push(error.message);
     }
   }
+  const profilePackMessages = [];
+  if (configDiagnosis.exists) {
+    const profileCheck = await checkProjectProfilePacks(root);
+    for (const errItem of profileCheck.errors) {
+      if (!configShapeMessages.includes(errItem.message)) {
+        profilePackMessages.push(`${errItem.path}: ${errItem.message}`);
+      }
+    }
+    if (profileCheck.configured) {
+      for (const warnItem of profileCheck.warnings) {
+        profilePackMessages.push(`${warnItem.path}: ${warnItem.message}`);
+      }
+    }
+  }
   const warnings = [
     ...cli.warnings,
     ...nodeCompatible ? [] : [`Node.js ${process.versions.node} does not satisfy ${REQUIRED_NODE_VERSION}.`],
@@ -4533,7 +6833,8 @@ async function doctorArtifactChain(root, options = {}) {
       `better-sqlite3 binding probe FAILED at stage "${probe.failedStage}" (cause ${probe.cause}): ${probe.suggestion}`
     ],
     ...configShapeMessages,
-    ...loadConfigMessages
+    ...loadConfigMessages,
+    ...profilePackMessages
   ];
   return {
     schemaVersion: "1.0",
@@ -4615,7 +6916,7 @@ async function detectSupportedCommands(cliPath) {
   const args = cliPath.endsWith(".js") ? [cliPath, "--help"] : ["--help"];
   let help = "";
   try {
-    const result = await execFileAsync2(command, args);
+    const result = await execFileAsync3(command, args);
     help = `${result.stdout}
 ${result.stderr}`;
   } catch (error) {
@@ -4627,7 +6928,7 @@ ${maybe.stderr ?? ""}`;
 }
 async function pathExists(path) {
   try {
-    await (0, import_promises5.access)(path, import_node_fs3.constants.R_OK);
+    await (0, import_promises7.access)(path, import_node_fs4.constants.R_OK);
     return true;
   } catch {
     return false;
@@ -4635,7 +6936,7 @@ async function pathExists(path) {
 }
 async function findCommandOnPath(command) {
   try {
-    const result = await execFileAsync2("sh", ["-c", `command -v ${command}`]);
+    const result = await execFileAsync3("sh", ["-c", `command -v ${command}`]);
     const resolved = result.stdout.trim().split("\n")[0];
     return resolved.length > 0 ? resolved : void 0;
   } catch {
@@ -4643,7 +6944,7 @@ async function findCommandOnPath(command) {
   }
 }
 function resolveCandidatePath(root, candidatePath) {
-  return (0, import_node_path8.isAbsolute)(candidatePath) ? candidatePath : (0, import_node_path8.resolve)(root, candidatePath);
+  return (0, import_node_path10.isAbsolute)(candidatePath) ? candidatePath : (0, import_node_path10.resolve)(root, candidatePath);
 }
 function isNodeCompatible(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
@@ -4653,7 +6954,7 @@ function isNodeCompatible(version) {
 }
 async function detectPnpmVersion() {
   try {
-    const result = await execFileAsync2("pnpm", ["--version"]);
+    const result = await execFileAsync3("pnpm", ["--version"]);
     return parsePnpmVersion(result.stdout);
   } catch {
     return void 0;
@@ -4685,42 +6986,43 @@ function bindingInstallRoot(cli, _root) {
 }
 function resolveCliInstallAnchor(cliPath) {
   const real = safeRealpath(cliPath);
-  if ((0, import_node_path8.basename)((0, import_node_path8.dirname)(real)) !== ".bin") return real;
+  if ((0, import_node_path10.basename)((0, import_node_path10.dirname)(real)) !== ".bin") return real;
   const shimTarget = readBinShimTarget(real);
   return shimTarget ? safeRealpath(shimTarget) : real;
 }
 function readBinShimTarget(shimPath) {
   let content;
   try {
-    content = (0, import_node_fs3.readFileSync)(shimPath, "utf-8");
+    content = (0, import_node_fs4.readFileSync)(shimPath, "utf-8");
   } catch {
     return void 0;
   }
   if (!content.startsWith("#!")) return void 0;
   const match = /\$basedir\/(\.\.(?:\/[^"'\s]+)+\.js)/.exec(content);
   if (!match) return void 0;
-  return (0, import_node_path8.resolve)((0, import_node_path8.dirname)(shimPath), match[1]);
+  return (0, import_node_path10.resolve)((0, import_node_path10.dirname)(shimPath), match[1]);
 }
 function safeRealpath(path) {
   try {
-    return (0, import_node_fs3.realpathSync)(path);
+    return (0, import_node_fs4.realpathSync)(path);
   } catch {
     return path;
   }
 }
-var import_node_child_process2, import_node_fs3, import_promises5, import_node_path8, import_node_util2, execFileAsync2, REQUIRED_NODE_VERSION, KNOWN_COMMANDS;
+var import_node_child_process3, import_node_fs4, import_promises7, import_node_path10, import_node_util3, execFileAsync3, REQUIRED_NODE_VERSION, KNOWN_COMMANDS;
 var init_cli_resolver = __esm({
   "src/cli-resolver.ts"() {
     "use strict";
-    import_node_child_process2 = require("child_process");
-    import_node_fs3 = require("fs");
-    import_promises5 = require("fs/promises");
-    import_node_path8 = require("path");
-    import_node_util2 = require("util");
+    import_node_child_process3 = require("child_process");
+    import_node_fs4 = require("fs");
+    import_promises7 = require("fs/promises");
+    import_node_path10 = require("path");
+    import_node_util3 = require("util");
     init_versioned_traceability();
     init_doctor();
+    init_profile_pack_registry();
     init_native_binding_diagnostics();
-    execFileAsync2 = (0, import_node_util2.promisify)(import_node_child_process2.execFile);
+    execFileAsync3 = (0, import_node_util3.promisify)(import_node_child_process3.execFile);
     REQUIRED_NODE_VERSION = ">=22.22.2 <23";
     KNOWN_COMMANDS = [
       "init",
@@ -4745,14 +7047,19 @@ var init_cli_resolver = __esm({
       "next-id",
       "refactor-id",
       "render",
-      "doctor"
+      "doctor",
+      "profile list",
+      "profile explain",
+      "profile compose",
+      "profile check",
+      "triage"
     ];
   }
 });
 
 // src/git-hook-path.ts
 async function resolveGitHookPath(root, hookName) {
-  const { stdout } = await execFileAsync3("git", [
+  const { stdout } = await execFileAsync4("git", [
     "-C",
     root,
     "rev-parse",
@@ -4761,16 +7068,16 @@ async function resolveGitHookPath(root, hookName) {
   ]);
   const value = stdout.trim();
   if (!value) throw new Error(`Git returned an empty hook path for ${hookName}`);
-  return (0, import_node_path9.isAbsolute)(value) ? (0, import_node_path9.resolve)(value) : (0, import_node_path9.resolve)(root, value);
+  return (0, import_node_path11.isAbsolute)(value) ? (0, import_node_path11.resolve)(value) : (0, import_node_path11.resolve)(root, value);
 }
-var import_node_child_process3, import_node_path9, import_node_util3, execFileAsync3;
+var import_node_child_process4, import_node_path11, import_node_util4, execFileAsync4;
 var init_git_hook_path = __esm({
   "src/git-hook-path.ts"() {
     "use strict";
-    import_node_child_process3 = require("child_process");
-    import_node_path9 = require("path");
-    import_node_util3 = require("util");
-    execFileAsync3 = (0, import_node_util3.promisify)(import_node_child_process3.execFile);
+    import_node_child_process4 = require("child_process");
+    import_node_path11 = require("path");
+    import_node_util4 = require("util");
+    execFileAsync4 = (0, import_node_util4.promisify)(import_node_child_process4.execFile);
   }
 });
 
@@ -5002,7 +7309,7 @@ async function readHookSnapshot(hookPath) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let metadata;
     try {
-      metadata = await (0, import_promises6.lstat)(hookPath, { bigint: true });
+      metadata = await (0, import_promises8.lstat)(hookPath, { bigint: true });
     } catch (error) {
       if (error.code === "ENOENT") {
         return { kind: "missing", bytes: Buffer.alloc(0) };
@@ -5018,7 +7325,7 @@ async function readHookSnapshot(hookPath) {
         size: metadata.size,
         mtimeNs: metadata.mtimeNs,
         mode: metadata.mode,
-        linkTarget: await (0, import_promises6.readlink)(hookPath)
+        linkTarget: await (0, import_promises8.readlink)(hookPath)
       };
     }
     if (!metadata.isFile()) {
@@ -5034,7 +7341,7 @@ async function readHookSnapshot(hookPath) {
     }
     let handle;
     try {
-      handle = await (0, import_promises6.open)(hookPath, import_node_fs4.constants.O_RDONLY | (import_node_fs4.constants.O_NOFOLLOW ?? 0));
+      handle = await (0, import_promises8.open)(hookPath, import_node_fs5.constants.O_RDONLY | (import_node_fs5.constants.O_NOFOLLOW ?? 0));
       const opened = await handle.stat({ bigint: true });
       if (opened.dev !== metadata.dev || opened.ino !== metadata.ino) {
         await handle.close();
@@ -5092,15 +7399,15 @@ async function removeHookAtomically(hookPath, snapshot) {
     throw new ConcurrentHookModificationError(hookPath);
   }
   if (current.kind !== "missing") {
-    await (0, import_promises6.unlink)(hookPath);
+    await (0, import_promises8.unlink)(hookPath);
   }
 }
 async function writeHookAtomically(hookPath, content, snapshot, mode) {
-  await (0, import_promises6.mkdir)((0, import_node_path10.dirname)(hookPath), { recursive: true });
-  const temporaryPath = (0, import_node_path10.join)((0, import_node_path10.dirname)(hookPath), `.${(0, import_node_path10.basename)(hookPath)}.${(0, import_node_crypto2.randomUUID)()}.tmp`);
+  await (0, import_promises8.mkdir)((0, import_node_path12.dirname)(hookPath), { recursive: true });
+  const temporaryPath = (0, import_node_path12.join)((0, import_node_path12.dirname)(hookPath), `.${(0, import_node_path12.basename)(hookPath)}.${(0, import_node_crypto2.randomUUID)()}.tmp`);
   let temporaryExists = false;
   try {
-    const temporary = await (0, import_promises6.open)(temporaryPath, "wx", mode);
+    const temporary = await (0, import_promises8.open)(temporaryPath, "wx", mode);
     temporaryExists = true;
     try {
       await temporary.writeFile(content);
@@ -5113,11 +7420,11 @@ async function writeHookAtomically(hookPath, content, snapshot, mode) {
     if (!sameHookSnapshot(snapshot, current)) {
       throw new ConcurrentHookModificationError(hookPath);
     }
-    await (0, import_promises6.rename)(temporaryPath, hookPath);
+    await (0, import_promises8.rename)(temporaryPath, hookPath);
     temporaryExists = false;
   } finally {
     if (temporaryExists) {
-      await (0, import_promises6.unlink)(temporaryPath).catch((error) => {
+      await (0, import_promises8.unlink)(temporaryPath).catch((error) => {
         if (error.code !== "ENOENT") {
           throw error;
         }
@@ -5143,14 +7450,14 @@ function findManagedRange(content, begin, end) {
     end: endLine < 0 ? content.length : endLine + 1
   };
 }
-var import_node_fs4, import_node_crypto2, import_promises6, import_node_path10, DEFAULT_MARKER_ID, MANAGED_STATE_PREFIX, UnsupportedHookInterpreterError, SymlinkHookUnsupportedError, UnsupportedHookTypeError, InvalidManagedHookStateError, ConcurrentHookModificationError, HookTransactionRollbackError;
+var import_node_fs5, import_node_crypto2, import_promises8, import_node_path12, DEFAULT_MARKER_ID, MANAGED_STATE_PREFIX, UnsupportedHookInterpreterError, SymlinkHookUnsupportedError, UnsupportedHookTypeError, InvalidManagedHookStateError, ConcurrentHookModificationError, HookTransactionRollbackError;
 var init_hook_installer = __esm({
   "src/hook-installer.ts"() {
     "use strict";
-    import_node_fs4 = require("fs");
+    import_node_fs5 = require("fs");
     import_node_crypto2 = require("crypto");
-    import_promises6 = require("fs/promises");
-    import_node_path10 = require("path");
+    import_promises8 = require("fs/promises");
+    import_node_path12 = require("path");
     DEFAULT_MARKER_ID = "artifact-chain-assistant";
     MANAGED_STATE_PREFIX = "# artifact-chain-assistant managed state v1:";
     UnsupportedHookInterpreterError = class extends Error {
@@ -5221,20 +7528,20 @@ function canonicalizePathWithMissingTail(targetPath, depth = 0) {
   if (depth > 16) {
     throw new Error(`\u6536\u4EF6\u7BB1\u8DEF\u5F84\u7B26\u53F7\u94FE\u63A5\u5C42\u7EA7\u8FC7\u6DF1\u6216\u5B58\u5728\u5FAA\u73AF\u5F15\u7528\uFF1A${targetPath}`);
   }
-  let current = (0, import_node_path11.resolve)(targetPath);
+  let current = (0, import_node_path13.resolve)(targetPath);
   const missingSegments = [];
   while (true) {
     try {
-      const statInfo = (0, import_node_fs5.lstatSync)(current);
+      const statInfo = (0, import_node_fs6.lstatSync)(current);
       try {
-        const realExisting = (0, import_node_fs5.realpathSync)(current);
-        return missingSegments.length > 0 ? (0, import_node_path11.join)(realExisting, ...missingSegments) : realExisting;
+        const realExisting = (0, import_node_fs6.realpathSync)(current);
+        return missingSegments.length > 0 ? (0, import_node_path13.join)(realExisting, ...missingSegments) : realExisting;
       } catch (realErr) {
         const code = realErr.code;
         if (code === "ENOENT" && statInfo.isSymbolicLink()) {
-          const linkTarget = (0, import_node_fs5.readlinkSync)(current);
-          const resolvedLink = (0, import_node_path11.isAbsolute)(linkTarget) ? linkTarget : (0, import_node_path11.resolve)((0, import_node_path11.dirname)(current), linkTarget);
-          const nextPath = missingSegments.length > 0 ? (0, import_node_path11.join)(resolvedLink, ...missingSegments) : resolvedLink;
+          const linkTarget = (0, import_node_fs6.readlinkSync)(current);
+          const resolvedLink = (0, import_node_path13.isAbsolute)(linkTarget) ? linkTarget : (0, import_node_path13.resolve)((0, import_node_path13.dirname)(current), linkTarget);
+          const nextPath = missingSegments.length > 0 ? (0, import_node_path13.join)(resolvedLink, ...missingSegments) : resolvedLink;
           return canonicalizePathWithMissingTail(nextPath, depth + 1);
         }
         if (code !== "ENOENT" && code !== "ENOTDIR") {
@@ -5247,11 +7554,11 @@ function canonicalizePathWithMissingTail(targetPath, depth = 0) {
         throw statErr;
       }
     }
-    const parent = (0, import_node_path11.dirname)(current);
+    const parent = (0, import_node_path13.dirname)(current);
     if (parent === current) {
-      return missingSegments.length > 0 ? (0, import_node_path11.join)(current, ...missingSegments) : current;
+      return missingSegments.length > 0 ? (0, import_node_path13.join)(current, ...missingSegments) : current;
     }
-    missingSegments.unshift((0, import_node_path11.basename)(current));
+    missingSegments.unshift((0, import_node_path13.basename)(current));
     current = parent;
   }
 }
@@ -5270,15 +7577,15 @@ function validateMinScore(minScore, defaultValue = 0.15) {
   return minScore;
 }
 function resolveInboxFilePath(root = process.cwd(), inboxPath) {
-  const workspaceRoot = (0, import_node_path11.resolve)(root);
-  const candidate = !inboxPath ? (0, import_node_path11.join)(workspaceRoot, DEFAULT_INBOX_RELATIVE_PATH) : (0, import_node_path11.isAbsolute)(inboxPath) ? (0, import_node_path11.resolve)(inboxPath) : (0, import_node_path11.resolve)(workspaceRoot, inboxPath);
+  const workspaceRoot = (0, import_node_path13.resolve)(root);
+  const candidate = !inboxPath ? (0, import_node_path13.join)(workspaceRoot, DEFAULT_INBOX_RELATIVE_PATH) : (0, import_node_path13.isAbsolute)(inboxPath) ? (0, import_node_path13.resolve)(inboxPath) : (0, import_node_path13.resolve)(workspaceRoot, inboxPath);
   const realWorkspaceRoot = canonicalizePathWithMissingTail(workspaceRoot);
   const realCandidate = canonicalizePathWithMissingTail(candidate);
-  const rel = (0, import_node_path11.relative)(realWorkspaceRoot, realCandidate);
+  const rel = (0, import_node_path13.relative)(realWorkspaceRoot, realCandidate);
   if (rel === "") {
     throw new Error(`\u6536\u4EF6\u7BB1\u6587\u4EF6\u8DEF\u5F84\u4E0D\u80FD\u76F4\u63A5\u6307\u5411\u5DE5\u4F5C\u533A\u6839\u76EE\u5F55\uFF1A${inboxPath ?? DEFAULT_INBOX_RELATIVE_PATH}`);
   }
-  if (rel === ".." || rel.startsWith(`..${import_node_path11.sep}`) || (0, import_node_path11.isAbsolute)(rel)) {
+  if (rel === ".." || rel.startsWith(`..${import_node_path13.sep}`) || (0, import_node_path13.isAbsolute)(rel)) {
     throw new Error(
       `\u6536\u4EF6\u7BB1\u8DEF\u5F84\u4E0D\u80FD\u8D8A\u51FA\u5DE5\u4F5C\u533A\u6839\u76EE\u5F55\uFF08\u5DE5\u4F5C\u533A\uFF1A${workspaceRoot}\uFF0C\u4F20\u5165\u8DEF\u5F84\uFF1A${inboxPath ?? DEFAULT_INBOX_RELATIVE_PATH}\uFF09\u3002\u8BF7\u6539\u7528\u5DE5\u4F5C\u533A\u5185\u7684\u6587\u4EF6\u8DEF\u5F84\u3002`
     );
@@ -5288,7 +7595,7 @@ function resolveInboxFilePath(root = process.cwd(), inboxPath) {
 async function readInboxIdeasFile(inboxFilePath) {
   let raw;
   try {
-    raw = await (0, import_promises7.readFile)(inboxFilePath, "utf-8");
+    raw = await (0, import_promises9.readFile)(inboxFilePath, "utf-8");
   } catch (error) {
     if (error.code === "ENOENT") {
       return [];
@@ -5333,7 +7640,7 @@ function nextIdeaId(existing) {
   return `IDEA-${String(maxNumber + 1).padStart(4, "0")}`;
 }
 async function addInboxIdea(options) {
-  const workspaceRoot = (0, import_node_path11.resolve)(options.root ?? process.cwd());
+  const workspaceRoot = (0, import_node_path13.resolve)(options.root ?? process.cwd());
   const text = typeof options.text === "string" ? options.text.trim() : "";
   if (!text) {
     throw new Error('\u60F3\u6CD5\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\uFF1B\u8BF7\u4F20\u5165\u4E00\u53E5\u539F\u59CB\u60F3\u6CD5\u6587\u672C\uFF08\u4F8B\u5982\uFF1Aartifact-graph inbox add "\u5148\u4FDD\u5B58\u8DE8\u9879\u76EE\u60F3\u6CD5"\uFF09\u3002');
@@ -5360,8 +7667,8 @@ async function addInboxIdea(options) {
     createdAt: typeof options.createdAt === "string" && options.createdAt.trim().length > 0 ? options.createdAt.trim() : (/* @__PURE__ */ new Date()).toISOString(),
     status: "captured"
   };
-  await (0, import_promises7.mkdir)((0, import_node_path11.dirname)(inboxPath), { recursive: true });
-  const handle = await (0, import_promises7.open)(inboxPath, "a");
+  await (0, import_promises9.mkdir)((0, import_node_path13.dirname)(inboxPath), { recursive: true });
+  const handle = await (0, import_promises9.open)(inboxPath, "a");
   try {
     await handle.writeFile(`${JSON.stringify(idea)}
 `, "utf-8");
@@ -5379,7 +7686,7 @@ async function addInboxIdea(options) {
   };
 }
 async function listInboxIdeas(options = {}) {
-  const workspaceRoot = (0, import_node_path11.resolve)(options.root ?? process.cwd());
+  const workspaceRoot = (0, import_node_path13.resolve)(options.root ?? process.cwd());
   const limit = validatePositiveIntegerLimit(options.limit);
   const inboxPath = resolveInboxFilePath(workspaceRoot, options.inboxPath);
   let ideas = await readInboxIdeasFile(inboxPath);
@@ -5402,7 +7709,7 @@ async function listInboxIdeas(options = {}) {
   };
 }
 async function matchInboxIdea(options) {
-  const workspaceRoot = (0, import_node_path11.resolve)(options.root ?? process.cwd());
+  const workspaceRoot = (0, import_node_path13.resolve)(options.root ?? process.cwd());
   const query = typeof options.query === "string" ? options.query.trim() : "";
   if (!query) {
     throw new Error("\u68C0\u7D22\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\uFF1B\u8BF7\u63D0\u4F9B\u5F85\u6BD4\u5BF9\u7684\u60F3\u6CD5\u6216\u5173\u952E\u8BCD\u3002");
@@ -5498,11 +7805,11 @@ async function collectWorkspaceCandidates(workspaceRoot, primaryInboxPath) {
   const docs = [];
   const visitedFiles = /* @__PURE__ */ new Set();
   const toRelPath = (absPath) => {
-    const rel = (0, import_node_path11.relative)(workspaceRoot, absPath);
-    return rel && !rel.startsWith("..") ? rel.split(import_node_path11.sep).join("/") : absPath;
+    const rel = (0, import_node_path13.relative)(workspaceRoot, absPath);
+    return rel && !rel.startsWith("..") ? rel.split(import_node_path13.sep).join("/") : absPath;
   };
   const loadInboxDoc = async (filePath) => {
-    const normalized = (0, import_node_path11.resolve)(filePath);
+    const normalized = (0, import_node_path13.resolve)(filePath);
     if (visitedFiles.has(normalized)) return;
     visitedFiles.add(normalized);
     try {
@@ -5526,16 +7833,16 @@ async function collectWorkspaceCandidates(workspaceRoot, primaryInboxPath) {
     if (depth > 5) return;
     let entries;
     try {
-      entries = await (0, import_promises7.readdir)(dir, { withFileTypes: true });
+      entries = await (0, import_promises9.readdir)(dir, { withFileTypes: true });
     } catch {
       return;
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
-      const fullPath = (0, import_node_path11.join)(dir, entry.name);
+      const fullPath = (0, import_node_path13.join)(dir, entry.name);
       if (entry.isDirectory()) {
         if (entry.name === ".artifact-inbox") {
-          await loadInboxDoc((0, import_node_path11.join)(fullPath, "ideas.jsonl"));
+          await loadInboxDoc((0, import_node_path13.join)(fullPath, "ideas.jsonl"));
           continue;
         }
         if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
@@ -5554,13 +7861,13 @@ async function collectWorkspaceCandidates(workspaceRoot, primaryInboxPath) {
   return docs;
 }
 async function loadStoriesJson(fullPath, relPath, visitedFiles, docs) {
-  const normalized = (0, import_node_path11.resolve)(fullPath);
+  const normalized = (0, import_node_path13.resolve)(fullPath);
   if (visitedFiles.has(normalized)) return;
   visitedFiles.add(normalized);
   try {
-    const statInfo = await (0, import_promises7.lstat)(normalized);
+    const statInfo = await (0, import_promises9.lstat)(normalized);
     if (!statInfo.isFile() || statInfo.size > 2 * 1024 * 1024) return;
-    const parsed = JSON.parse(await (0, import_promises7.readFile)(normalized, "utf-8"));
+    const parsed = JSON.parse(await (0, import_promises9.readFile)(normalized, "utf-8"));
     const list = Array.isArray(parsed) ? parsed : parsed && typeof parsed === "object" && Array.isArray(parsed.stories) ? parsed.stories : [];
     for (const raw of list) {
       if (!raw || typeof raw !== "object") continue;
@@ -5582,13 +7889,13 @@ async function loadStoriesJson(fullPath, relPath, visitedFiles, docs) {
   }
 }
 async function loadMarkdownArtifact(fullPath, relPath, visitedFiles, docs) {
-  const normalized = (0, import_node_path11.resolve)(fullPath);
+  const normalized = (0, import_node_path13.resolve)(fullPath);
   if (visitedFiles.has(normalized)) return;
   visitedFiles.add(normalized);
   try {
-    const statInfo = await (0, import_promises7.lstat)(normalized);
+    const statInfo = await (0, import_promises9.lstat)(normalized);
     if (!statInfo.isFile() || statInfo.size > 512 * 1024) return;
-    const raw = await (0, import_promises7.readFile)(normalized, "utf-8");
+    const raw = await (0, import_promises9.readFile)(normalized, "utf-8");
     const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
     const fm = {};
     let bodyText = raw;
@@ -5660,13 +7967,13 @@ function renderInboxMatchMarkdown(result) {
   return `${lines.join("\n")}
 `;
 }
-var import_node_fs5, import_promises7, import_node_path11, DEFAULT_INBOX_RELATIVE_PATH, SKIP_DIRS, ARTIFACT_DIR_HINTS, ASCII_STOPWORDS, CJK_BOILERPLATE;
+var import_node_fs6, import_promises9, import_node_path13, DEFAULT_INBOX_RELATIVE_PATH, SKIP_DIRS, ARTIFACT_DIR_HINTS, ASCII_STOPWORDS, CJK_BOILERPLATE;
 var init_inbox = __esm({
   "src/inbox.ts"() {
     "use strict";
-    import_node_fs5 = require("fs");
-    import_promises7 = require("fs/promises");
-    import_node_path11 = require("path");
+    import_node_fs6 = require("fs");
+    import_promises9 = require("fs/promises");
+    import_node_path13 = require("path");
     DEFAULT_INBOX_RELATIVE_PATH = ".artifact-inbox/ideas.jsonl";
     SKIP_DIRS = /* @__PURE__ */ new Set([
       ".git",
@@ -5760,7 +8067,7 @@ async function loadHarness() {
   return await import("skill-family-harness-node");
 }
 function providerVersion() {
-  const anchor = typeof __filename === "string" ? __filename : import_meta2.url;
+  const anchor = typeof __filename === "string" ? __filename : import_meta3.url;
   const parsed = (0, import_node_module2.createRequire)(anchor)("../package.json");
   if (typeof parsed.version !== "string" || parsed.version.length === 0) {
     throw new Error("artifact-graph package.json is missing version");
@@ -5778,9 +8085,9 @@ function harnessKind(error) {
   return typeof details?.kind === "string" ? details.kind : void 0;
 }
 async function missingRequiredConfig(root) {
-  const configPath = (0, import_node_path12.join)(root, "artifact-graph.config.yaml");
+  const configPath = (0, import_node_path14.join)(root, "artifact-graph.config.yaml");
   try {
-    await (0, import_promises8.access)(configPath);
+    await (0, import_promises10.access)(configPath);
     return void 0;
   } catch (error) {
     if (error.code === "ENOENT") {
@@ -5898,7 +8205,7 @@ function buildLimitations(checks) {
   return [...new Set(limitations)];
 }
 function buildConclusion(root, checks) {
-  const absoluteRoot = (0, import_node_path12.resolve)(root);
+  const absoluteRoot = (0, import_node_path14.resolve)(root);
   const mapped = mapDomain(checks);
   const checked = checks.filter((check) => check.status === "completed").map((check) => check.name);
   const limitations = buildLimitations(checks);
@@ -5912,7 +8219,7 @@ function buildConclusion(root, checks) {
       entry: GRAPH_PROVIDER_ENTRY
     },
     subject: {
-      ref: (0, import_node_url2.pathToFileURL)(absoluteRoot).href
+      ref: (0, import_node_url3.pathToFileURL)(absoluteRoot).href
     },
     scope: {
       checked: mapped.completion === "not-performed" ? [] : checked,
@@ -5951,11 +8258,11 @@ async function assertConclusionShape(conclusion) {
   }
 }
 async function publishConclusion(absoluteOutput, conclusion) {
-  if (!(0, import_node_path12.isAbsolute)(absoluteOutput)) {
+  if (!(0, import_node_path14.isAbsolute)(absoluteOutput)) {
     return "--conclusion-output must be an absolute path";
   }
-  const outputRoot = (0, import_node_path12.dirname)(absoluteOutput);
-  const relPath = (0, import_node_path12.basename)(absoluteOutput);
+  const outputRoot = (0, import_node_path14.dirname)(absoluteOutput);
+  const relPath = (0, import_node_path14.basename)(absoluteOutput);
   if (relPath.length === 0 || relPath === "." || relPath === "..") {
     return "--conclusion-output must name a file";
   }
@@ -5973,7 +8280,7 @@ async function publishConclusion(absoluteOutput, conclusion) {
   }
 }
 async function runCheckProfessional(options) {
-  const root = (0, import_node_path12.resolve)(options.root);
+  const root = (0, import_node_path14.resolve)(options.root);
   const configGap = await missingRequiredConfig(root);
   const checks = configGap === void 0 ? await Promise.all([
     settleCheck(CHECK_VALIDATE, () => runValidate(root)),
@@ -5989,10 +8296,10 @@ async function runCheckProfessional(options) {
   if (options.conclusionOutput === void 0) {
     return { conclusion };
   }
-  if (!(0, import_node_path12.isAbsolute)(options.conclusionOutput)) {
+  if (!(0, import_node_path14.isAbsolute)(options.conclusionOutput)) {
     return { conclusion, writeError: "--conclusion-output must be an absolute path" };
   }
-  const writeError = await publishConclusion((0, import_node_path12.resolve)(options.conclusionOutput), conclusion);
+  const writeError = await publishConclusion((0, import_node_path14.resolve)(options.conclusionOutput), conclusion);
   return { conclusion, ...writeError ? { writeError } : {} };
 }
 function asRecord(value) {
@@ -6095,18 +8402,18 @@ async function runReadProof(options) {
   const exitCode = interpreted.status === "pass" ? 0 : interpreted.status === "not_pass" ? 1 : 2;
   return { result: interpreted, exitCode };
 }
-var import_promises8, import_node_module2, import_node_path12, import_node_url2, import_meta2, GRAPH_PROVIDER_ID, GRAPH_PROVIDER_ENTRY, PROFESSIONAL_CONCLUSION_OBJECT, GRAPH_DOMAIN_CODES, KNOWN_DOMAIN_CODES, CHECK_VALIDATE, CHECK_LOCK, CHECK_COVERAGE, STANDING_LIMITATION, CONTRACTS_PACKAGE_NAME;
+var import_promises10, import_node_module2, import_node_path14, import_node_url3, import_meta3, GRAPH_PROVIDER_ID, GRAPH_PROVIDER_ENTRY, PROFESSIONAL_CONCLUSION_OBJECT, GRAPH_DOMAIN_CODES, KNOWN_DOMAIN_CODES, CHECK_VALIDATE, CHECK_LOCK, CHECK_COVERAGE, STANDING_LIMITATION, CONTRACTS_PACKAGE_NAME;
 var init_professional_conclusion = __esm({
   "src/professional-conclusion.ts"() {
     "use strict";
-    import_promises8 = require("fs/promises");
+    import_promises10 = require("fs/promises");
     import_node_module2 = require("module");
-    import_node_path12 = require("path");
-    import_node_url2 = require("url");
+    import_node_path14 = require("path");
+    import_node_url3 = require("url");
     init_coverage();
     init_index();
     init_versioned_traceability();
-    import_meta2 = {};
+    import_meta3 = {};
     GRAPH_PROVIDER_ID = "artifact-graph";
     GRAPH_PROVIDER_ENTRY = "check-professional";
     PROFESSIONAL_CONCLUSION_OBJECT = "professional-conclusion";
@@ -6853,7 +9160,7 @@ function validatePolicyCompatibility(policy, baseContract) {
   };
 }
 async function loadContract(contractPath, options) {
-  const rawContent = await (0, import_promises9.readFile)(contractPath, "utf-8");
+  const rawContent = await (0, import_promises11.readFile)(contractPath, "utf-8");
   let schema;
   try {
     schema = JSON.parse(rawContent);
@@ -6901,10 +9208,10 @@ async function loadContract(contractPath, options) {
 }
 async function loadContractsFromDirectory(contractsDir, options) {
   const contracts = [];
-  const entries = await (0, import_promises9.readdir)(contractsDir, { withFileTypes: true });
+  const entries = await (0, import_promises11.readdir)(contractsDir, { withFileTypes: true });
   for (const entry of entries) {
     if (entry.isDirectory()) {
-      const schemaPath = (0, import_node_path13.join)(contractsDir, entry.name, "schema.json");
+      const schemaPath = (0, import_node_path15.join)(contractsDir, entry.name, "schema.json");
       const contract = await loadContract(schemaPath, options);
       contracts.push(contract);
     }
@@ -6914,7 +9221,7 @@ async function loadContractsFromDirectory(contractsDir, options) {
 function getValidator(schema) {
   const key = `${schema.$id || "default"}#${computeRevisionDigest(JSON.stringify(schema))}`;
   if (!_validatorCache.has(key)) {
-    const AjvCtor = import_ajv2.default;
+    const AjvCtor = import_ajv3.default;
     const ajv = new AjvCtor({ allErrors: true, strict: false });
     _validatorCache.set(key, ajv.compile(schema));
   }
@@ -7019,14 +9326,14 @@ async function loadContractCatalog(contractsDir, options) {
   }
   return catalog;
 }
-var import_node_crypto3, import_promises9, import_node_path13, import_ajv2, CONTRACT_ERROR_CODES, ContractError, OFFICIAL_AUTHORITY, OFFICIAL_NAMESPACE_PATTERN, ContractRegistry, _validatorCache, E2E_NORMALIZER_CONFIG, ContractCatalog;
+var import_node_crypto3, import_promises11, import_node_path15, import_ajv3, CONTRACT_ERROR_CODES, ContractError, OFFICIAL_AUTHORITY, OFFICIAL_NAMESPACE_PATTERN, ContractRegistry, _validatorCache, E2E_NORMALIZER_CONFIG, ContractCatalog;
 var init_contract_kernel = __esm({
   "src/contract-kernel.ts"() {
     "use strict";
     import_node_crypto3 = require("crypto");
-    import_promises9 = require("fs/promises");
-    import_node_path13 = require("path");
-    import_ajv2 = __toESM(require("ajv"), 1);
+    import_promises11 = require("fs/promises");
+    import_node_path15 = require("path");
+    import_ajv3 = __toESM(require("ajv"), 1);
     CONTRACT_ERROR_CODES = {
       /** Contract identity not found */
       CONTRACT_NOT_FOUND: "CONTRACT_NOT_FOUND",
@@ -7508,13 +9815,13 @@ function rawDigest(value, path) {
 async function resolveRealRoot(root) {
   let canonical;
   try {
-    canonical = await (0, import_promises10.realpath)((0, import_node_path14.resolve)(root));
+    canonical = await (0, import_promises12.realpath)((0, import_node_path16.resolve)(root));
   } catch (cause) {
     return failure("ROOT_INVALID", `Project root cannot be resolved: ${cause.message}`);
   }
   let info;
   try {
-    info = await (0, import_promises10.lstat)(canonical);
+    info = await (0, import_promises12.lstat)(canonical);
   } catch (cause) {
     return failure("ROOT_INVALID", `Project root cannot be inspected: ${cause.message}`);
   }
@@ -7534,7 +9841,7 @@ async function qualifyRestructureMechanism(root) {
   if (!canonical.ok) return canonical;
   let type;
   try {
-    type = (await (0, import_promises10.statfs)(canonical.data)).type;
+    type = (await (0, import_promises12.statfs)(canonical.data)).type;
   } catch (cause) {
     return failure("APPLY_ENVIRONMENT_UNSUPPORTED", `Project root filesystem cannot be inspected: ${cause.message}`);
   }
@@ -7547,8 +9854,8 @@ async function qualifyRestructureMechanism(root) {
   return { ok: true, data: { root: canonical.data, filesystem: RESTRUCTURE_QUALIFIED_FILESYSTEM } };
 }
 async function ensureRestructureMechanismRoot(canonicalRoot, options) {
-  const target = (0, import_node_path14.join)(canonicalRoot, RESTRUCTURE_RECOVERY_REL_PATH);
-  const current = async () => (0, import_promises10.lstat)(target).catch((cause) => cause.code === "ENOENT" ? null : Promise.reject(cause));
+  const target = (0, import_node_path16.join)(canonicalRoot, RESTRUCTURE_RECOVERY_REL_PATH);
+  const current = async () => (0, import_promises12.lstat)(target).catch((cause) => cause.code === "ENOENT" ? null : Promise.reject(cause));
   let info = await current();
   if (info === null) {
     if (!options.create) {
@@ -7559,7 +9866,7 @@ async function ensureRestructureMechanismRoot(canonicalRoot, options) {
     }
     let created = false;
     try {
-      await (0, import_promises10.mkdir)(target, { mode: RESTRUCTURE_RECOVERY_ROOT_MODE });
+      await (0, import_promises12.mkdir)(target, { mode: RESTRUCTURE_RECOVERY_ROOT_MODE });
       created = true;
     } catch (cause) {
       if (cause.code !== "EEXIST") {
@@ -7572,7 +9879,7 @@ async function ensureRestructureMechanismRoot(canonicalRoot, options) {
       return failure("MECHANISM_ROOT_UNSAFE", `${target} must be one real directory, not a link or special entry`);
     }
     if (created && (info.mode & 4095) !== RESTRUCTURE_RECOVERY_ROOT_MODE) {
-      await (0, import_promises10.chmod)(target, RESTRUCTURE_RECOVERY_ROOT_MODE);
+      await (0, import_promises12.chmod)(target, RESTRUCTURE_RECOVERY_ROOT_MODE);
       info = await current();
       if (info === null || info.isSymbolicLink() || !info.isDirectory()) {
         return failure("MECHANISM_ROOT_UNSAFE", `${target} must be one real directory, not a link or special entry`);
@@ -7661,7 +9968,7 @@ async function applyRestructureFileSet(canonicalRoot, plan, options) {
   return await verifyMechanismResult(raw);
 }
 async function observeRestructureJournal(canonicalRoot) {
-  const journalRoot = (0, import_node_path14.join)(canonicalRoot, RESTRUCTURE_RECOVERY_REL_PATH, "journal");
+  const journalRoot = (0, import_node_path16.join)(canonicalRoot, RESTRUCTURE_RECOVERY_REL_PATH, "journal");
   const module2 = await loadFoundationModule();
   try {
     return { ok: true, data: await module2.inspectStateStoreLock(journalRoot, { recoveryObservation: true }) };
@@ -7848,13 +10155,13 @@ function projectRestructureFileSetResult(result, planPath = "", planDigest = "")
   const reading = result.operation === "apply" ? applyProjection(result) : result.operation === "recover" ? recoverProjection(result) : pruneProjection(result);
   return { ...base, ...reading };
 }
-var import_node_crypto4, import_promises10, import_node_path14, RESTRUCTURE_RECOVERY_REL_PATH, RESTRUCTURE_RECOVERY_JOURNAL_REL_PATH, RESTRUCTURE_RECOVERY_ROOT_MODE, RESTRUCTURE_QUALIFIED_PLATFORM, RESTRUCTURE_QUALIFIED_ARCH, RESTRUCTURE_QUALIFIED_FILESYSTEM, APFS_STATFS_TYPE, DIGEST_PREFIX, RAW_SHA256_PATTERN, FOUNDATION_PACKAGE_NAME, CONTRACTS_PACKAGE_NAME2, FILE_SET_RESULT_OBJECT, APPLY_MAINTENANCE_ERROR_KINDS;
+var import_node_crypto4, import_promises12, import_node_path16, RESTRUCTURE_RECOVERY_REL_PATH, RESTRUCTURE_RECOVERY_JOURNAL_REL_PATH, RESTRUCTURE_RECOVERY_ROOT_MODE, RESTRUCTURE_QUALIFIED_PLATFORM, RESTRUCTURE_QUALIFIED_ARCH, RESTRUCTURE_QUALIFIED_FILESYSTEM, APFS_STATFS_TYPE, DIGEST_PREFIX, RAW_SHA256_PATTERN, FOUNDATION_PACKAGE_NAME, CONTRACTS_PACKAGE_NAME2, FILE_SET_RESULT_OBJECT, APPLY_MAINTENANCE_ERROR_KINDS;
 var init_restructure_file_set = __esm({
   "src/restructure-file-set.ts"() {
     "use strict";
     import_node_crypto4 = require("crypto");
-    import_promises10 = require("fs/promises");
-    import_node_path14 = require("path");
+    import_promises12 = require("fs/promises");
+    import_node_path16 = require("path");
     RESTRUCTURE_RECOVERY_REL_PATH = ".foundation-file-apply";
     RESTRUCTURE_RECOVERY_JOURNAL_REL_PATH = `${RESTRUCTURE_RECOVERY_REL_PATH}/journal`;
     RESTRUCTURE_RECOVERY_ROOT_MODE = 448;
@@ -7886,7 +10193,7 @@ function digestRestructureValue(value) {
   return digestBytes(canonicalJson(value));
 }
 function normalizeRelativePath2(value) {
-  if (!value || value.includes("\0") || (0, import_node_path15.isAbsolute)(value)) return void 0;
+  if (!value || value.includes("\0") || (0, import_node_path17.isAbsolute)(value)) return void 0;
   const normalized = value.replace(/\\/g, "/").replace(/^\.\//, "");
   if (!normalized || normalized === "." || normalized.split("/").some((part) => part === ".." || part === "")) return void 0;
   return normalized;
@@ -7900,13 +10207,13 @@ function isPathAllowed(path, allowed) {
 async function readContainedFileWithMode(root, path) {
   const normalized = normalizeRelativePath2(path);
   if (!normalized) throw new Error(`Path must be a project-relative path without traversal: ${path}`);
-  const absoluteRoot = (0, import_node_path15.resolve)(root);
-  const absolutePath = (0, import_node_path15.resolve)(absoluteRoot, normalized);
-  if ((0, import_node_path15.relative)(absoluteRoot, absolutePath).startsWith("..")) throw new Error(`Path escapes project root: ${path}`);
+  const absoluteRoot = (0, import_node_path17.resolve)(root);
+  const absolutePath = (0, import_node_path17.resolve)(absoluteRoot, normalized);
+  if ((0, import_node_path17.relative)(absoluteRoot, absolutePath).startsWith("..")) throw new Error(`Path escapes project root: ${path}`);
   try {
-    const info = await (0, import_promises11.lstat)(absolutePath);
+    const info = await (0, import_promises13.lstat)(absolutePath);
     if (info.isSymbolicLink() || !info.isFile()) throw new Error(`Path is not a regular file: ${path}`);
-    return { buffer: await (0, import_promises11.readFile)(absolutePath), mode: info.mode & MAX_POSIX_MODE };
+    return { buffer: await (0, import_promises13.readFile)(absolutePath), mode: info.mode & MAX_POSIX_MODE };
   } catch (error) {
     if (error.code === "ENOENT") return void 0;
     throw error;
@@ -7934,7 +10241,7 @@ async function configSnapshot(root) {
   return snapshotFile(root, "artifact-graph.config.yaml");
 }
 async function loadRestructureContract(name) {
-  return loadContract((0, import_node_path15.join)(CONTRACT_ROOT, `restructure-${name}`, "schema.json"), { expectedAuthority: "artifact" });
+  return loadContract((0, import_node_path17.join)(CONTRACT_ROOT, `restructure-${name}`, "schema.json"), { expectedAuthority: "artifact" });
 }
 async function validateDomainContract(name, value) {
   const contract = await loadRestructureContract(name);
@@ -8195,7 +10502,7 @@ function splitMarkdownTarget(target) {
 }
 async function pathExists2(absolutePath) {
   try {
-    await (0, import_promises11.lstat)(absolutePath);
+    await (0, import_promises13.lstat)(absolutePath);
     return true;
   } catch {
     return false;
@@ -8203,20 +10510,20 @@ async function pathExists2(absolutePath) {
 }
 async function scanUnsupportedReferences(root, sourcePaths, targetPaths) {
   const migrationPaths = [.../* @__PURE__ */ new Set([...sourcePaths, ...targetPaths])];
-  const migrationNames = new Set(migrationPaths.map((path) => import_node_path15.posix.basename(path)));
-  const directories = new Set(migrationPaths.map((path) => import_node_path15.posix.dirname(path)));
+  const migrationNames = new Set(migrationPaths.map((path) => import_node_path17.posix.basename(path)));
+  const directories = new Set(migrationPaths.map((path) => import_node_path17.posix.dirname(path)));
   const findings = [];
   async function visit(directory) {
-    for (const entry of await (0, import_promises11.readdir)(directory, { withFileTypes: true })) {
+    for (const entry of await (0, import_promises13.readdir)(directory, { withFileTypes: true })) {
       if (entry.isDirectory() && SKIPPED_SCAN_DIRS.has(entry.name)) continue;
-      const absolute = (0, import_node_path15.join)(directory, entry.name);
+      const absolute = (0, import_node_path17.join)(directory, entry.name);
       if (entry.isDirectory()) {
         await visit(absolute);
         continue;
       }
       if (!entry.isFile() || !TEXT_EXTENSIONS.test(entry.name)) continue;
-      const path = (0, import_node_path15.relative)(root, absolute).replace(/\\/g, "/");
-      const raw = await (0, import_promises11.readFile)(absolute, "utf8");
+      const path = (0, import_node_path17.relative)(root, absolute).replace(/\\/g, "/");
+      const raw = await (0, import_promises13.readFile)(absolute, "utf8");
       const namesTheMigration = migrationPaths.some((reference) => raw.includes(reference));
       const lines = raw.split(/\r?\n/);
       for (const [index, line] of lines.entries()) {
@@ -8228,8 +10535,8 @@ async function scanUnsupportedReferences(root, sourcePaths, targetPaths) {
             const literal = match[0];
             const { path: linkPath, anchor } = splitMarkdownTarget(match[2]);
             if (!linkPath || linkPath.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(linkPath)) continue;
-            if (!migrationNames.has(import_node_path15.posix.basename(linkPath))) continue;
-            const resolved = normalizeRelativePath2(import_node_path15.posix.join(import_node_path15.posix.dirname(path), linkPath));
+            if (!migrationNames.has(import_node_path17.posix.basename(linkPath))) continue;
+            const resolved = normalizeRelativePath2(import_node_path17.posix.join(import_node_path17.posix.dirname(path), linkPath));
             if (!resolved || targetPaths.includes(resolved)) continue;
             if (anchor) {
               findings.push(finding(
@@ -8238,7 +10545,7 @@ async function scanUnsupportedReferences(root, sourcePaths, targetPaths) {
                 path,
                 lineNumber
               ));
-            } else if (!await pathExists2((0, import_node_path15.resolve)(root, resolved))) {
+            } else if (!await pathExists2((0, import_node_path17.resolve)(root, resolved))) {
               findings.push(finding(
                 "SIBLING_RELATIVE_REFERENCE_UNRESOLVED",
                 `The relative reference "${literal}" does not resolve inside the project although its file name matches a migration path; its intended destination must be decided explicitly`,
@@ -8263,7 +10570,7 @@ async function scanUnsupportedReferences(root, sourcePaths, targetPaths) {
       }
     }
   }
-  await visit((0, import_node_path15.resolve)(root));
+  await visit((0, import_node_path17.resolve)(root));
   const unique = new Map(findings.map((item) => [`${item.code}	${item.path}	${item.line}	${item.message}`, item]));
   return [...unique.values()].sort((left, right) => (left.path ?? "").localeCompare(right.path ?? "") || (left.line ?? 0) - (right.line ?? 0) || left.code.localeCompare(right.code));
 }
@@ -8279,15 +10586,15 @@ function mergeFindings(target, additions) {
 async function scanConsumerCandidates(root, references, excludedPaths = /* @__PURE__ */ new Set()) {
   const results = [];
   async function visit(directory) {
-    for (const entry of await (0, import_promises11.readdir)(directory, { withFileTypes: true })) {
+    for (const entry of await (0, import_promises13.readdir)(directory, { withFileTypes: true })) {
       if (entry.isDirectory() && SKIPPED_SCAN_DIRS.has(entry.name)) continue;
-      const absolute = (0, import_node_path15.join)(directory, entry.name);
+      const absolute = (0, import_node_path17.join)(directory, entry.name);
       if (entry.isDirectory()) {
         await visit(absolute);
       } else if (entry.isFile() && TEXT_EXTENSIONS.test(entry.name)) {
-        const path = (0, import_node_path15.relative)(root, absolute).replace(/\\/g, "/");
+        const path = (0, import_node_path17.relative)(root, absolute).replace(/\\/g, "/");
         if (excludedPaths.has(path)) continue;
-        const raw = await (0, import_promises11.readFile)(absolute, "utf8");
+        const raw = await (0, import_promises13.readFile)(absolute, "utf8");
         raw.split(/\r?\n/).forEach((line, index) => {
           for (const reference of references) {
             if (path !== reference && line.includes(reference)) results.push({ path, line: index + 1, reference });
@@ -8296,7 +10603,7 @@ async function scanConsumerCandidates(root, references, excludedPaths = /* @__PU
       }
     }
   }
-  await visit((0, import_node_path15.resolve)(root));
+  await visit((0, import_node_path17.resolve)(root));
   return results.sort((left, right) => left.path.localeCompare(right.path) || left.line - right.line || left.reference.localeCompare(right.reference));
 }
 function expectedRelationTargets(mapping) {
@@ -8336,7 +10643,7 @@ function restructureBoundaryFindings(operations, limits) {
   const expectedCreateMode = createModeForUmask(limits.umask);
   const applyModeContract = limits.mode_contract === "apply";
   for (const operation of operations) {
-    const parent = (0, import_node_path15.dirname)(operation.path) || ".";
+    const parent = (0, import_node_path17.dirname)(operation.path) || ".";
     if (!operation.parent_exists) {
       findings.push(finding("PARENT_DIRECTORY_MISSING", `Parent directory does not exist or is not a directory: ${parent}`, operation.path));
     } else if (operation.parent_device !== null && operation.parent_device !== operation.root_device) {
@@ -8385,7 +10692,7 @@ function restructureBoundaryFindings(operations, limits) {
 }
 async function probeDirectory(absolutePath) {
   try {
-    const info = await (0, import_promises11.stat)(absolutePath);
+    const info = await (0, import_promises13.stat)(absolutePath);
     return { exists: info.isDirectory(), device: info.dev };
   } catch (error) {
     const code = error.code;
@@ -8527,7 +10834,7 @@ async function planRestructure(root, input) {
     }
     pathMoves.push(move);
     rangesByPath.set(sourcePath, pathMoves);
-    if ((0, import_node_path15.dirname)(sourcePath) !== (0, import_node_path15.dirname)(targetPath)) {
+    if ((0, import_node_path17.dirname)(sourcePath) !== (0, import_node_path17.dirname)(targetPath)) {
       for (const link of findRelativeLinks(fragment.toString("utf8"))) {
         const explicitlyEdited = mapping.prose_edits.some((edit) => edit.target_path === targetPath && edit.old_text.includes(link));
         if (!explicitlyEdited) blockers.push(finding("RELATIVE_LINK_REQUIRES_MAPPING", `Relative reference "${link}" changes base directory when moved to ${targetPath}`, sourcePath));
@@ -8644,15 +10951,15 @@ async function planRestructure(root, input) {
       diff: readableDiff(path, original?.toString("utf8"), deleteFile ? void 0 : candidate.toString("utf8"))
     });
   }
-  const rootDirectory = await probeDirectory((0, import_node_path15.resolve)(root));
+  const rootDirectory = await probeDirectory((0, import_node_path17.resolve)(root));
   const parentProbes = /* @__PURE__ */ new Map();
   for (const candidate of candidates) {
-    const parent = (0, import_node_path15.dirname)(candidate.path);
-    if (!parentProbes.has(parent)) parentProbes.set(parent, await probeDirectory((0, import_node_path15.resolve)(root, parent)));
+    const parent = (0, import_node_path17.dirname)(candidate.path);
+    if (!parentProbes.has(parent)) parentProbes.set(parent, await probeDirectory((0, import_node_path17.resolve)(root, parent)));
   }
   blockers.push(...restructureBoundaryFindings(
     candidates.map((candidate) => {
-      const parent = parentProbes.get((0, import_node_path15.dirname)(candidate.path));
+      const parent = parentProbes.get((0, import_node_path17.dirname)(candidate.path));
       return {
         path: candidate.path,
         action: candidate.action,
@@ -8778,10 +11085,10 @@ function refusal(code, message, findings = []) {
   return { ok: false, error: { code, message, ...findings.length === 0 ? {} : { details: findings } } };
 }
 async function loadRestructurePlanDocument(operation, canonicalRoot, planPath) {
-  const absolute = (0, import_node_path15.resolve)(planPath);
+  const absolute = (0, import_node_path17.resolve)(planPath);
   let info;
   try {
-    info = await (0, import_promises11.lstat)(absolute);
+    info = await (0, import_promises13.lstat)(absolute);
   } catch (cause) {
     return refusal("PLAN_FILE_UNREADABLE", `Plan document cannot be read: ${absolute} (${cause.message})`);
   }
@@ -8790,7 +11097,7 @@ async function loadRestructurePlanDocument(operation, canonicalRoot, planPath) {
   }
   let bytes;
   try {
-    bytes = await (0, import_promises11.readFile)(absolute);
+    bytes = await (0, import_promises13.readFile)(absolute);
   } catch (cause) {
     return refusal("PLAN_FILE_UNREADABLE", `Plan document cannot be read: ${absolute} (${cause.message})`);
   }
@@ -8802,7 +11109,7 @@ async function loadRestructurePlanDocument(operation, canonicalRoot, planPath) {
   }
   const gate = await gateRestructureOperationPlan(operation, parsed);
   if (!gate.ok) return gate;
-  return { ok: true, data: { path: absolute, realPath: await (0, import_promises11.realpath)(absolute), digest: digestBytes(bytes), root: canonicalRoot, plan: gate.data } };
+  return { ok: true, data: { path: absolute, realPath: await (0, import_promises13.realpath)(absolute), digest: digestBytes(bytes), root: canonicalRoot, plan: gate.data } };
 }
 function planRootIdentityFindings(document) {
   const findings = [];
@@ -8821,19 +11128,19 @@ function planRootIdentityFindings(document) {
   if (document.plan.config_snapshot.path !== "artifact-graph.config.yaml") {
     findings.push(finding("ROOT_IDENTITY_MISMATCH", `The plan does not record this project's configuration file: ${document.plan.config_snapshot.path}`));
   }
-  const relativePlan = (0, import_node_path15.relative)(document.root, document.realPath);
-  if (!relativePlan || relativePlan.startsWith("..") || (0, import_node_path15.isAbsolute)(relativePlan)) {
+  const relativePlan = (0, import_node_path17.relative)(document.root, document.realPath);
+  if (!relativePlan || relativePlan.startsWith("..") || (0, import_node_path17.isAbsolute)(relativePlan)) {
     findings.push(finding("ROOT_IDENTITY_MISMATCH", `The plan document is outside the project root: ${document.realPath}`, document.realPath));
   }
   return findings;
 }
 async function operationBoundaries(root, plan) {
-  const rootDirectory = await probeDirectory((0, import_node_path15.resolve)(root));
+  const rootDirectory = await probeDirectory((0, import_node_path17.resolve)(root));
   const parents = /* @__PURE__ */ new Map();
   const boundaries = [];
   for (const candidate of plan.candidates) {
-    const parent = (0, import_node_path15.dirname)(candidate.path) || ".";
-    if (!parents.has(parent)) parents.set(parent, await probeDirectory((0, import_node_path15.resolve)(root, parent)));
+    const parent = (0, import_node_path17.dirname)(candidate.path) || ".";
+    if (!parents.has(parent)) parents.set(parent, await probeDirectory((0, import_node_path17.resolve)(root, parent)));
     const probe = parents.get(parent);
     boundaries.push({
       path: candidate.path,
@@ -8858,7 +11165,7 @@ async function applyPreconditionFindings(root, document) {
     findings.push(finding("CONFIG_CHANGED", "artifact-graph configuration changed after planning", currentConfig.path));
   }
   for (const snapshot of plan.input_snapshots) await verifySnapshot(root, snapshot, findings);
-  const relativePlan = (0, import_node_path15.relative)(root, document.realPath).replace(/\\/g, "/");
+  const relativePlan = (0, import_node_path17.relative)(root, document.realPath).replace(/\\/g, "/");
   for (const candidate of plan.candidates) {
     if (candidate.path === relativePlan) {
       findings.push(finding("PLAN_IN_WRITE_SET", `The plan document is inside its own candidate write set: ${candidate.path}`, candidate.path));
@@ -8941,7 +11248,7 @@ async function applyRestructure(input) {
   if (drift.length > 0) return refusal("APPLY_PRECONDITION_FAILED", "The project drifted after planning; nothing was written", drift);
   const mechanismRoot = await ensureRestructureMechanismRoot(qualification.data.root, { create: true });
   if (!mechanismRoot.ok) return mechanismRoot;
-  const planRelPath = (0, import_node_path15.relative)(qualification.data.root, document.data.realPath).replace(/\\/g, "/");
+  const planRelPath = (0, import_node_path17.relative)(qualification.data.root, document.data.realPath).replace(/\\/g, "/");
   const applied = await applyRestructureFileSet(qualification.data.root, plan, {
     validate: createRestructureValidationCallback(plan, [planRelPath])
   });
@@ -8998,27 +11305,27 @@ async function pruneRestructureRecovery(input) {
   const projection = projectRestructureFileSetResult(pruned.data, document.data.realPath, document.data.digest);
   return projection.ok ? { ok: true, data: projection } : { ok: false, error: { code: projection.code, message: projection.message, details: projection } };
 }
-var import_node_crypto5, import_promises11, import_node_path15, import_node_url3, import_meta3, RESTRUCTURE_PLAN_SCHEMA_VERSION, RESTRUCTURE_VALIDATION_TIMEOUT_MS, RESTRUCTURE_MAX_OPERATIONS, RESTRUCTURE_MAX_TOTAL_BYTES, MAX_POSIX_MODE, CREATE_MODE_BASE, MODULE_DIRECTORY, CONTRACT_ROOT, SKIPPED_SCAN_DIRS, TEXT_EXTENSIONS, MARKDOWN_LINK_PATTERN, RUNTIME_PATH_MARKER, MARKDOWN_FILE_SUFFIX, SCRIPT_FILE_SUFFIX;
+var import_node_crypto5, import_promises13, import_node_path17, import_node_url4, import_meta4, RESTRUCTURE_PLAN_SCHEMA_VERSION, RESTRUCTURE_VALIDATION_TIMEOUT_MS, RESTRUCTURE_MAX_OPERATIONS, RESTRUCTURE_MAX_TOTAL_BYTES, MAX_POSIX_MODE, CREATE_MODE_BASE, MODULE_DIRECTORY, CONTRACT_ROOT, SKIPPED_SCAN_DIRS, TEXT_EXTENSIONS, MARKDOWN_LINK_PATTERN, RUNTIME_PATH_MARKER, MARKDOWN_FILE_SUFFIX, SCRIPT_FILE_SUFFIX;
 var init_restructure = __esm({
   "src/restructure.ts"() {
     "use strict";
     import_node_crypto5 = require("crypto");
-    import_promises11 = require("fs/promises");
-    import_node_path15 = require("path");
-    import_node_url3 = require("url");
+    import_promises13 = require("fs/promises");
+    import_node_path17 = require("path");
+    import_node_url4 = require("url");
     init_index();
     init_contract_kernel();
     init_restructure_software();
     init_restructure_file_set();
-    import_meta3 = {};
+    import_meta4 = {};
     RESTRUCTURE_PLAN_SCHEMA_VERSION = "1.1";
     RESTRUCTURE_VALIDATION_TIMEOUT_MS = 3e4;
     RESTRUCTURE_MAX_OPERATIONS = 1024;
     RESTRUCTURE_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
     MAX_POSIX_MODE = 511;
     CREATE_MODE_BASE = 438;
-    MODULE_DIRECTORY = typeof __dirname === "string" ? __dirname : (0, import_node_path15.dirname)((0, import_node_url3.fileURLToPath)(import_meta3.url));
-    CONTRACT_ROOT = (0, import_node_path15.join)(MODULE_DIRECTORY, "..", "contracts");
+    MODULE_DIRECTORY = typeof __dirname === "string" ? __dirname : (0, import_node_path17.dirname)((0, import_node_url4.fileURLToPath)(import_meta4.url));
+    CONTRACT_ROOT = (0, import_node_path17.join)(MODULE_DIRECTORY, "..", "contracts");
     SKIPPED_SCAN_DIRS = /* @__PURE__ */ new Set([".git", "node_modules", "dist", "coverage", ".tmp", ".codex", ".worktrees", ".foundation-file-apply", ".artifact-graph"]);
     TEXT_EXTENSIONS = /\.(?:md|markdown|json|ya?ml|[cm]?[jt]sx?)$/i;
     MARKDOWN_LINK_PATTERN = /!?\[([^\]\n]*)\]\(([^)\n]+)\)/g;
@@ -9043,7 +11350,7 @@ async function resolveSafeWithinRoot(rootReal, relPath) {
     return { ok: false, reason: "\u8DEF\u5F84\u4E0D\u80FD\u4E3A\u7A7A\u6216\u5305\u542B\u7A7A\u5B57\u7B26" };
   }
   const normalized = normalizeSlashPath(relPath.trim());
-  if ((0, import_node_path16.isAbsolute)(normalized) || normalized.startsWith("/")) {
+  if ((0, import_node_path18.isAbsolute)(normalized) || normalized.startsWith("/")) {
     return { ok: false, reason: `\u4ED3\u5185\u8DEF\u5F84\u5FC5\u987B\u662F\u76F8\u5BF9\u8DEF\u5F84\uFF0C\u7981\u6B62\u4F7F\u7528\u7EDD\u5BF9\u8DEF\u5F84\uFF1A${relPath}` };
   }
   const segments = splitCleanSegments(normalized);
@@ -9055,9 +11362,9 @@ async function resolveSafeWithinRoot(rootReal, relPath) {
   }
   let cursor = rootReal;
   for (const segment of segments) {
-    cursor = (0, import_node_path16.join)(cursor, segment);
+    cursor = (0, import_node_path18.join)(cursor, segment);
     try {
-      const st = await (0, import_promises12.lstat)(cursor);
+      const st = await (0, import_promises14.lstat)(cursor);
       if (st.isSymbolicLink()) {
         return { ok: false, reason: `\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\u8BFB\u53D6\u7B26\u53F7\u94FE\u63A5\u8DEF\u5F84\uFF1A${normalized}` };
       }
@@ -9068,11 +11375,11 @@ async function resolveSafeWithinRoot(rootReal, relPath) {
       return { ok: false, reason: `\u65E0\u6CD5\u8BBF\u95EE\u8DEF\u5F84 ${normalized}\uFF1A${error.message}` };
     }
   }
-  const realTarget = await (0, import_promises12.realpath)(cursor);
-  if (realTarget !== rootReal && !realTarget.startsWith(`${rootReal}${import_node_path16.sep}`)) {
+  const realTarget = await (0, import_promises14.realpath)(cursor);
+  if (realTarget !== rootReal && !realTarget.startsWith(`${rootReal}${import_node_path18.sep}`)) {
     return { ok: false, reason: `\u771F\u5B9E\u8DEF\u5F84\u5DF2\u9003\u9038\u5F53\u524D\u4ED3\u5E93\u6839\u76EE\u5F55\uFF1A${normalized}` };
   }
-  const finalStat = await (0, import_promises12.lstat)(realTarget);
+  const finalStat = await (0, import_promises14.lstat)(realTarget);
   if (!finalStat.isFile()) {
     return { ok: false, reason: `\u76EE\u6807\u8DEF\u5F84\u4E0D\u662F\u5E38\u89C4\u6587\u4EF6\uFF1A${normalized}` };
   }
@@ -9083,7 +11390,7 @@ async function resolveSafeRelatedRepo(baseRootReal, relRepo) {
     return { ok: false, reason: "\u5173\u8054\u4ED3\u5E93\u8DEF\u5F84\u4E0D\u80FD\u4E3A\u7A7A\u6216\u5305\u542B\u7A7A\u5B57\u7B26" };
   }
   const trimmed = relRepo.trim().replace(/\\/g, "/");
-  if ((0, import_node_path16.isAbsolute)(trimmed) || trimmed.startsWith("/")) {
+  if ((0, import_node_path18.isAbsolute)(trimmed) || trimmed.startsWith("/")) {
     return { ok: false, reason: `\u5173\u8054\u4ED3\u5E93\u5FC5\u987B\u4F7F\u7528\u76F8\u5BF9\u8DEF\u5F84\uFF0C\u7981\u6B62\u7EDD\u5BF9\u8DEF\u5F84\uFF1A${relRepo}` };
   }
   const rawSegments = trimmed.split("/").filter((seg) => seg.length > 0 && seg !== ".");
@@ -9108,44 +11415,44 @@ async function resolveSafeRelatedRepo(baseRootReal, relRepo) {
   }
   let ancestor = baseRootReal;
   for (let i = 0; i < leadingDotDots; i += 1) {
-    const nextParent = (0, import_node_path16.dirname)(ancestor);
+    const nextParent = (0, import_node_path18.dirname)(ancestor);
     if (nextParent === ancestor) {
       return { ok: false, reason: `\u5173\u8054\u4ED3\u5E93\u8DEF\u5F84\u8D8A\u8FC7\u6587\u4EF6\u7CFB\u7EDF\u6839\u76EE\u5F55\uFF1A${relRepo}` };
     }
     ancestor = nextParent;
   }
   const userHome = (0, import_node_os.homedir)();
-  const ancestorReal = await (0, import_promises12.realpath)(ancestor).catch(() => ancestor);
+  const ancestorReal = await (0, import_promises14.realpath)(ancestor).catch(() => ancestor);
   if (ancestorReal === "/" || ancestorReal === userHome) {
     return { ok: false, reason: `\u5B89\u5168\u7B56\u7565\u7981\u6B62\u4EE5\u7CFB\u7EDF\u6839\u6216\u7528\u6237\u4E3B\u76EE\u5F55\u4F5C\u4E3A\u5DE5\u4F5C\u533A\u8FB9\u754C\uFF1A${relRepo}` };
   }
   let cursor = ancestorReal;
   for (const seg of nonDotSegments) {
-    cursor = (0, import_node_path16.join)(cursor, seg);
+    cursor = (0, import_node_path18.join)(cursor, seg);
     try {
-      const st = await (0, import_promises12.lstat)(cursor);
+      const st = await (0, import_promises14.lstat)(cursor);
       if (st.isSymbolicLink()) {
         return { ok: false, reason: `\u5173\u8054\u4ED3\u5E93\u8DEF\u5F84\u5305\u542B\u7B26\u53F7\u94FE\u63A5\uFF0C\u62D2\u7EDD\u9003\u9038\u98CE\u9669\uFF1A${relRepo}` };
       }
     } catch (error) {
       if (error.code === "ENOENT") {
-        return { ok: true, repoRealPath: (0, import_node_path16.resolve)(baseRootReal, trimmed), exists: false };
+        return { ok: true, repoRealPath: (0, import_node_path18.resolve)(baseRootReal, trimmed), exists: false };
       }
       return { ok: false, reason: `\u65E0\u6CD5\u68C0\u67E5\u5173\u8054\u4ED3\u5E93\u8DEF\u5F84 ${relRepo}\uFF1A${error.message}` };
     }
   }
-  const targetStat = await (0, import_promises12.lstat)(cursor);
+  const targetStat = await (0, import_promises14.lstat)(cursor);
   if (!targetStat.isDirectory()) {
     return { ok: false, reason: `\u5173\u8054\u4ED3\u5E93\u8DEF\u5F84\u4E0D\u662F\u6709\u6548\u76EE\u5F55\uFF1A${relRepo}` };
   }
-  const targetReal = await (0, import_promises12.realpath)(cursor);
-  if (targetReal !== ancestorReal && !targetReal.startsWith(`${ancestorReal}${import_node_path16.sep}`)) {
+  const targetReal = await (0, import_promises14.realpath)(cursor);
+  if (targetReal !== ancestorReal && !targetReal.startsWith(`${ancestorReal}${import_node_path18.sep}`)) {
     return { ok: false, reason: `\u5173\u8054\u4ED3\u5E93\u771F\u5B9E\u8DEF\u5F84\u9003\u9038\u51FA\u5141\u8BB8\u7684\u5171\u540C\u5DE5\u4F5C\u533A\u7956\u5148\uFF1A${relRepo}` };
   }
   return { ok: true, repoRealPath: targetReal, exists: true };
 }
 async function computeFileSha256(absFilePath) {
-  const bytes = await (0, import_promises12.readFile)(absFilePath);
+  const bytes = await (0, import_promises14.readFile)(absFilePath);
   return `sha256:${(0, import_node_crypto6.createHash)("sha256").update(bytes).digest("hex")}`;
 }
 async function readSafeFileDigest(rootReal, relPath) {
@@ -9172,15 +11479,15 @@ async function walkImplementationEntries(rootReal, entryGlobs, excludeGlobs) {
   async function visit(currentDir) {
     let entries;
     try {
-      entries = await (0, import_promises12.readdir)(currentDir, { withFileTypes: true });
+      entries = await (0, import_promises14.readdir)(currentDir, { withFileTypes: true });
     } catch (error) {
       if (error.code === "ENOENT") return;
       throw error;
     }
     for (const entry of entries) {
       if (SKIPPED_WALK_DIRS2.has(entry.name)) continue;
-      const fullPath = (0, import_node_path16.join)(currentDir, entry.name);
-      const rel = (0, import_node_path16.relative)(rootReal, fullPath).split(import_node_path16.sep).join("/");
+      const fullPath = (0, import_node_path18.join)(currentDir, entry.name);
+      const rel = (0, import_node_path18.relative)(rootReal, fullPath).split(import_node_path18.sep).join("/");
       const isExcluded = excludeGlobs.some((pattern) => matchesRunnerGlob(rel, pattern));
       if (entry.isSymbolicLink()) {
         if (!isExcluded && entryGlobs.some((pattern) => matchesRunnerGlob(rel, pattern) || matchesRunnerGlob(`${rel}/`, pattern))) {
@@ -9212,15 +11519,15 @@ async function walkImplementationEntries(rootReal, entryGlobs, excludeGlobs) {
   };
 }
 async function readVersionLockRaw(rootReal) {
-  const lockFullPath = (0, import_node_path16.join)(rootReal, VERSION_LOCK_PATH);
-  if (!(0, import_node_fs6.existsSync)(lockFullPath)) {
+  const lockFullPath = (0, import_node_path18.join)(rootReal, VERSION_LOCK_PATH);
+  if (!(0, import_node_fs7.existsSync)(lockFullPath)) {
     return { schemaVersion: "1.0", locks: [], artifactRelations: [] };
   }
   const safeCheck = await resolveSafeWithinRoot(rootReal, VERSION_LOCK_PATH);
   if (!safeCheck.ok) {
     throw new Error(safeCheck.reason);
   }
-  const raw = JSON.parse(await (0, import_promises12.readFile)(safeCheck.fullRealPath, "utf-8"));
+  const raw = JSON.parse(await (0, import_promises14.readFile)(safeCheck.fullRealPath, "utf-8"));
   return {
     schemaVersion: "1.0",
     locks: Array.isArray(raw.locks) ? raw.locks : [],
@@ -9438,8 +11745,8 @@ async function auditIntraRepo(rootReal, strict) {
   };
 }
 async function readJsonSafe(rootReal, relPath) {
-  const fullCandidate = (0, import_node_path16.join)(rootReal, relPath);
-  if (!(0, import_node_fs6.existsSync)(fullCandidate)) {
+  const fullCandidate = (0, import_node_path18.join)(rootReal, relPath);
+  if (!(0, import_node_fs7.existsSync)(fullCandidate)) {
     return { exists: false };
   }
   const safe = await resolveSafeWithinRoot(rootReal, relPath);
@@ -9447,7 +11754,7 @@ async function readJsonSafe(rootReal, relPath) {
     return { exists: true, ok: false, error: safe.reason };
   }
   try {
-    const raw = await (0, import_promises12.readFile)(safe.fullRealPath, "utf-8");
+    const raw = await (0, import_promises14.readFile)(safe.fullRealPath, "utf-8");
     return { exists: true, ok: true, data: JSON.parse(raw), fullRealPath: safe.fullRealPath };
   } catch (error) {
     return { exists: true, ok: false, error: `JSON \u89E3\u6790\u5931\u8D25\uFF08${relPath}\uFF09\uFF1A${error.message}` };
@@ -9494,7 +11801,7 @@ async function checkReadonlyReceipt(downstreamRootReal, portfolioRootReal, recei
     return { valid: false, reason: `\u53EA\u8BFB\u76EE\u6807\u58F0\u660E\u7684\u9A8C\u8BC1\u6536\u636E\u4E0D\u53EF\u7528\uFF08${receiptPath}\uFF09\uFF1A${check.reason}` };
   }
   try {
-    const raw = (await (0, import_promises12.readFile)(check.fullRealPath, "utf-8")).trim();
+    const raw = (await (0, import_promises14.readFile)(check.fullRealPath, "utf-8")).trim();
     if (!raw) {
       return { valid: false, reason: `\u53EA\u8BFB\u76EE\u6807\u9A8C\u8BC1\u6536\u636E\u5185\u5BB9\u4E3A\u7A7A\uFF1A${receiptPath}` };
     }
@@ -9552,7 +11859,7 @@ async function verifyFileDigestRef(rootReal, ref) {
     return false;
   }
   try {
-    const bytes = await (0, import_promises12.readFile)(resolved.fullRealPath);
+    const bytes = await (0, import_promises14.readFile)(resolved.fullRealPath);
     const actualSha = (0, import_node_crypto6.createHash)("sha256").update(bytes).digest("hex");
     return actualSha === ref.sha256;
   } catch {
@@ -9694,7 +12001,7 @@ async function verifyDownstreamExecutionReceipt(downstreamRootReal) {
   }
   if (releaseCfg.status === "ok") {
     try {
-      const loadedYaml = import_js_yaml2.default.load(await (0, import_promises12.readFile)(releaseCfg.fullRealPath, "utf-8"));
+      const loadedYaml = import_js_yaml4.default.load(await (0, import_promises14.readFile)(releaseCfg.fullRealPath, "utf-8"));
       if (isPlainRecord(loadedYaml) && isPlainRecord(loadedYaml.testIntake)) {
         if (typeof loadedYaml.testIntake.requirementsFile === "string" && loadedYaml.testIntake.requirementsFile.trim()) {
           reqRelPath = loadedYaml.testIntake.requirementsFile.trim();
@@ -9714,7 +12021,7 @@ async function verifyDownstreamExecutionReceipt(downstreamRootReal) {
   }
   if (reqFile.status === "ok") {
     try {
-      const reqBytes = await (0, import_promises12.readFile)(reqFile.fullRealPath);
+      const reqBytes = await (0, import_promises14.readFile)(reqFile.fullRealPath);
       const reqParsed = JSON.parse(reqBytes.toString("utf-8"));
       if (!isPlainRecord(reqParsed) || !Array.isArray(reqParsed.requirements) || reqParsed.requirements.length === 0) {
         return { valid: false };
@@ -9754,7 +12061,7 @@ async function verifyDownstreamExecutionReceipt(downstreamRootReal) {
     }
     if (candidate.status === "ok") {
       try {
-        parsedReceipts.push(JSON.parse(await (0, import_promises12.readFile)(candidate.fullRealPath, "utf-8")));
+        parsedReceipts.push(JSON.parse(await (0, import_promises14.readFile)(candidate.fullRealPath, "utf-8")));
       } catch {
         return { valid: false };
       }
@@ -10024,7 +12331,7 @@ async function auditPortfolioLayer(rootReal, strict, intraCache) {
                   remediation: [`\u6838\u5BF9 ${alloc.verifiedReceiptPath} \u662F\u5426\u6307\u5411\u5B8C\u6574\u4E14\u6709\u6548\u7684\u53EA\u8BFB\u9A8C\u8BC1\u6536\u636E\u6587\u4EF6\u3002`]
                 });
               }
-            } else if ((0, import_node_fs6.existsSync)((0, import_node_path16.join)(downstreamRoot, "artifact-graph.config.yaml")) && (0, import_node_fs6.existsSync)((0, import_node_path16.join)(downstreamRoot, VERSION_LOCK_PATH))) {
+            } else if ((0, import_node_fs7.existsSync)((0, import_node_path18.join)(downstreamRoot, "artifact-graph.config.yaml")) && (0, import_node_fs7.existsSync)((0, import_node_path18.join)(downstreamRoot, VERSION_LOCK_PATH))) {
               let roIntra = intraCache.get(downstreamRoot);
               if (!roIntra) {
                 roIntra = await auditIntraRepo(downstreamRoot, strict);
@@ -10298,7 +12605,7 @@ async function auditPortfolioLayer(rootReal, strict, intraCache) {
   }
   let selfConfig = intraCache.get(rootReal)?.config;
   let selfGraph = intraCache.get(rootReal)?.graph;
-  if ((!selfConfig || !selfGraph) && (0, import_node_fs6.existsSync)((0, import_node_path16.join)(rootReal, "artifact-graph.config.yaml"))) {
+  if ((!selfConfig || !selfGraph) && (0, import_node_fs7.existsSync)((0, import_node_path18.join)(rootReal, "artifact-graph.config.yaml"))) {
     try {
       selfConfig = await loadConfig(rootReal);
       selfGraph = await scanArtifacts(rootReal, selfConfig);
@@ -10340,20 +12647,20 @@ async function resolveExplicitPortfolioOverride(portfolioRootOption) {
   if (!portfolioRootOption || portfolioRootOption.includes("\0")) {
     return { ok: false, reason: "portfolioRoot \u53C2\u6570\u4E0D\u80FD\u4E3A\u7A7A\u6216\u5305\u542B\u7A7A\u5B57\u7B26" };
   }
-  const abs = (0, import_node_path16.resolve)(portfolioRootOption);
-  const segs = abs.split(import_node_path16.sep).filter(Boolean);
+  const abs = (0, import_node_path18.resolve)(portfolioRootOption);
+  const segs = abs.split(import_node_path18.sep).filter(Boolean);
   if (hasForbiddenSegment(segs)) {
     return { ok: false, reason: `portfolioRoot \u7981\u6B62\u5305\u542B\u53D7\u4FDD\u62A4\u9690\u85CF\u76EE\u5F55\uFF1A${portfolioRootOption}` };
   }
   try {
-    const st = await (0, import_promises12.lstat)(abs);
+    const st = await (0, import_promises14.lstat)(abs);
     if (st.isSymbolicLink()) {
       return { ok: false, reason: `\u5B89\u5168\u7B56\u7565\u62D2\u7EDD\u76F4\u63A5\u5C06\u7B26\u53F7\u94FE\u63A5\u4F5C\u4E3A portfolioRoot\uFF1A${portfolioRootOption}` };
     }
     if (!st.isDirectory()) {
       return { ok: false, reason: `portfolioRoot \u4E0D\u662F\u6709\u6548\u76EE\u5F55\uFF1A${portfolioRootOption}` };
     }
-    const real = await (0, import_promises12.realpath)(abs);
+    const real = await (0, import_promises14.realpath)(abs);
     if (real === "/" || real === (0, import_node_os.homedir)()) {
       return { ok: false, reason: `portfolioRoot \u4E0D\u80FD\u6307\u5411\u7CFB\u7EDF\u6839\u76EE\u5F55\u6216\u7528\u6237\u4E3B\u76EE\u5F55\uFF1A${portfolioRootOption}` };
     }
@@ -10406,7 +12713,7 @@ async function auditChildProjectLayer(rootReal, opts) {
       message: `upstreamPortfolio \u5B89\u5168\u6821\u9A8C\u5931\u8D25\uFF1A${upstreamCheck.reason}`,
       remediation: ["\u5C06 upstreamPortfolio \u4FEE\u6B63\u4E3A\u6307\u5411\u540C\u7236\u7EA7\u6216\u5DE5\u4F5C\u533A\u5144\u5F1F\u4ED3\u5E93\u7684\u5408\u6CD5\u76F8\u5BF9\u8DEF\u5F84\u3002"]
     });
-  } else if (!upstreamCheck.exists || !(0, import_node_fs6.existsSync)((0, import_node_path16.join)(upstreamCheck.repoRealPath, PORTFOLIO_ALLOCATIONS_PATH))) {
+  } else if (!upstreamCheck.exists || !(0, import_node_fs7.existsSync)((0, import_node_path18.join)(upstreamCheck.repoRealPath, PORTFOLIO_ALLOCATIONS_PATH))) {
     issues.push({
       code: "UPSTREAM_PORTFOLIO_UNREACHABLE",
       layer: "child-upstream",
@@ -10583,11 +12890,11 @@ async function auditChildProjectLayer(rootReal, opts) {
   };
 }
 async function auditBidirectionalAlignment(root, opts = {}) {
-  const rootReal = await (0, import_promises12.realpath)((0, import_node_path16.resolve)(root));
+  const rootReal = await (0, import_promises14.realpath)((0, import_node_path18.resolve)(root));
   const strict = opts.strict === true;
-  const hasConfig = (0, import_node_fs6.existsSync)((0, import_node_path16.join)(rootReal, "artifact-graph.config.yaml"));
-  const hasPortfolio = (0, import_node_fs6.existsSync)((0, import_node_path16.join)(rootReal, PORTFOLIO_ALLOCATIONS_PATH));
-  const hasChildBindings = (0, import_node_fs6.existsSync)((0, import_node_path16.join)(rootReal, UPSTREAM_BINDINGS_PATH));
+  const hasConfig = (0, import_node_fs7.existsSync)((0, import_node_path18.join)(rootReal, "artifact-graph.config.yaml"));
+  const hasPortfolio = (0, import_node_fs7.existsSync)((0, import_node_path18.join)(rootReal, PORTFOLIO_ALLOCATIONS_PATH));
+  const hasChildBindings = (0, import_node_fs7.existsSync)((0, import_node_path18.join)(rootReal, UPSTREAM_BINDINGS_PATH));
   if (!hasConfig && !hasPortfolio && !hasChildBindings) {
     throw new Error(`\u672A\u5728 ${rootReal} \u627E\u5230 artifact-graph.config.yaml\u3001${PORTFOLIO_ALLOCATIONS_PATH} \u6216 ${UPSTREAM_BINDINGS_PATH}\uFF0C\u65E0\u6CD5\u6267\u884C\u53CC\u5411\u5BF9\u9F50\u68C0\u67E5\u3002`);
   }
@@ -10659,20 +12966,20 @@ async function writeJsonIfChanged(fullPath, data) {
 `;
   let prevRaw = "";
   try {
-    prevRaw = await (0, import_promises12.readFile)(fullPath, "utf-8");
+    prevRaw = await (0, import_promises14.readFile)(fullPath, "utf-8");
   } catch {
     prevRaw = "";
   }
   if (prevRaw === nextRaw) {
     return false;
   }
-  await (0, import_promises12.writeFile)(fullPath, nextRaw, "utf-8");
+  await (0, import_promises14.writeFile)(fullPath, nextRaw, "utf-8");
   return true;
 }
 async function refreshBidirectionalAlignmentLocks(root, opts = {}) {
-  const rootReal = await (0, import_promises12.realpath)((0, import_node_path16.resolve)(root));
-  const hasPortfolio = (0, import_node_fs6.existsSync)((0, import_node_path16.join)(rootReal, PORTFOLIO_ALLOCATIONS_PATH));
-  const hasChildBindings = (0, import_node_fs6.existsSync)((0, import_node_path16.join)(rootReal, UPSTREAM_BINDINGS_PATH));
+  const rootReal = await (0, import_promises14.realpath)((0, import_node_path18.resolve)(root));
+  const hasPortfolio = (0, import_node_fs7.existsSync)((0, import_node_path18.join)(rootReal, PORTFOLIO_ALLOCATIONS_PATH));
+  const hasChildBindings = (0, import_node_fs7.existsSync)((0, import_node_path18.join)(rootReal, UPSTREAM_BINDINGS_PATH));
   if (!hasPortfolio && !hasChildBindings) {
     throw new Error(`\u672A\u5728 ${rootReal} \u627E\u5230 ${PORTFOLIO_ALLOCATIONS_PATH} \u6216 ${UPSTREAM_BINDINGS_PATH}\uFF0C\u65E0\u9700\u6216\u65E0\u6CD5\u6267\u884C\u53CC\u5411\u7ED1\u5B9A\u5237\u65B0\u3002`);
   }
@@ -10819,7 +13126,7 @@ async function refreshBidirectionalAlignmentLocks(root, opts = {}) {
       }
       for (const [downstreamRoot, bundle] of dirtyDownstreamBindings.entries()) {
         if (await writeJsonIfChanged(bundle.fullRealPath, bundle.doc)) {
-          updatedFiles.add((0, import_node_path16.join)((0, import_node_path16.relative)(rootReal, downstreamRoot) || ".", UPSTREAM_BINDINGS_PATH).split(import_node_path16.sep).join("/"));
+          updatedFiles.add((0, import_node_path18.join)((0, import_node_path18.relative)(rootReal, downstreamRoot) || ".", UPSTREAM_BINDINGS_PATH).split(import_node_path18.sep).join("/"));
         }
       }
     }
@@ -10838,7 +13145,7 @@ async function refreshBidirectionalAlignmentLocks(root, opts = {}) {
     } else {
       const bindingsDoc = loadedBindings.data;
       const upstreamCheck = opts.portfolioRoot ? await resolveExplicitPortfolioOverride(opts.portfolioRoot) : await resolveSafeRelatedRepo(rootReal, bindingsDoc.upstreamPortfolio);
-      if (!upstreamCheck.ok || !upstreamCheck.exists || !(0, import_node_fs6.existsSync)((0, import_node_path16.join)(upstreamCheck.repoRealPath, PORTFOLIO_ALLOCATIONS_PATH))) {
+      if (!upstreamCheck.ok || !upstreamCheck.exists || !(0, import_node_fs7.existsSync)((0, import_node_path18.join)(upstreamCheck.repoRealPath, PORTFOLIO_ALLOCATIONS_PATH))) {
         const reason = !upstreamCheck.ok ? upstreamCheck.reason : `\u4E0A\u6E38\u9AD8\u9636\u89C4\u5212\u4ED3\u4E0D\u53EF\u8FBE\uFF1A${bindingsDoc.upstreamPortfolio}`;
         skipped.push({ scope: "child-upstream", uid: "*", reason });
         issues.push({
@@ -10931,7 +13238,7 @@ async function refreshBidirectionalAlignmentLocks(root, opts = {}) {
             updatedFiles.add(UPSTREAM_BINDINGS_PATH);
           }
           if (await writeJsonIfChanged(loadedPortfolio.fullRealPath, portfolioDoc)) {
-            updatedFiles.add((0, import_node_path16.join)((0, import_node_path16.relative)(rootReal, upstreamRoot) || ".", PORTFOLIO_ALLOCATIONS_PATH).split(import_node_path16.sep).join("/"));
+            updatedFiles.add((0, import_node_path18.join)((0, import_node_path18.relative)(rootReal, upstreamRoot) || ".", PORTFOLIO_ALLOCATIONS_PATH).split(import_node_path18.sep).join("/"));
           }
         }
       }
@@ -11080,16 +13387,16 @@ function renderBidirectionalAlignmentLockMarkdown(result) {
   return `${lines.join("\n")}
 `;
 }
-var import_node_crypto6, import_node_fs6, import_promises12, import_node_os, import_node_path16, import_js_yaml2, PORTFOLIO_ALLOCATIONS_PATH, UPSTREAM_BINDINGS_PATH, SHA256_DIGEST_RE, VALID_DISPOSITIONS, HISTORICAL_REQUIREMENT_STATUSES, SKIPPED_WALK_DIRS2, FORBIDDEN_PATH_SEGMENTS, MAX_REPO_PARENT_HOPS, NON_REFINEMENT_EDGE_KINDS, FAIL_OR_PENDING_RECEIPT_STATUSES, PASSING_EXECUTION_DISPOSITIONS, ALLOWED_SFT_OVERALL_STATUSES;
+var import_node_crypto6, import_node_fs7, import_promises14, import_node_os, import_node_path18, import_js_yaml4, PORTFOLIO_ALLOCATIONS_PATH, UPSTREAM_BINDINGS_PATH, SHA256_DIGEST_RE, VALID_DISPOSITIONS, HISTORICAL_REQUIREMENT_STATUSES, SKIPPED_WALK_DIRS2, FORBIDDEN_PATH_SEGMENTS, MAX_REPO_PARENT_HOPS, NON_REFINEMENT_EDGE_KINDS, FAIL_OR_PENDING_RECEIPT_STATUSES, PASSING_EXECUTION_DISPOSITIONS, ALLOWED_SFT_OVERALL_STATUSES;
 var init_bidirectional_alignment = __esm({
   "src/bidirectional-alignment.ts"() {
     "use strict";
     import_node_crypto6 = require("crypto");
-    import_node_fs6 = require("fs");
-    import_promises12 = require("fs/promises");
+    import_node_fs7 = require("fs");
+    import_promises14 = require("fs/promises");
     import_node_os = require("os");
-    import_node_path16 = require("path");
-    import_js_yaml2 = __toESM(require("js-yaml"), 1);
+    import_node_path18 = require("path");
+    import_js_yaml4 = __toESM(require("js-yaml"), 1);
     init_index();
     init_file_walker();
     init_glob_matcher();
@@ -11128,6 +13435,7 @@ var init_bidirectional_alignment = __esm({
 // src/index.ts
 var index_exports = {};
 __export(index_exports, {
+  ALL_COMPLETENESS_DIMENSIONS: () => ALL_COMPLETENESS_DIMENSIONS,
   ALWAYS_PRESENT: () => ALWAYS_PRESENT_ITEMS,
   BASELINE_CONSTRAINTS: () => BASELINE_CONSTRAINTS,
   BASELINE_CONSTRAINTS_COUNT: () => BASELINE_CONSTRAINTS_COUNT,
@@ -11149,6 +13457,8 @@ __export(index_exports, {
   MIN_PROMPT_CHARS: () => MIN_PROMPT_CHARS,
   PORTFOLIO_ALLOCATIONS_PATH: () => PORTFOLIO_ALLOCATIONS_PATH,
   PROFESSIONAL_CONCLUSION_OBJECT: () => PROFESSIONAL_CONCLUSION_OBJECT,
+  ProfilePackError: () => ProfilePackError,
+  ProfilePackRegistry: () => ProfilePackRegistry,
   RESTRUCTURE_MAX_OPERATIONS: () => RESTRUCTURE_MAX_OPERATIONS,
   RESTRUCTURE_MAX_TOTAL_BYTES: () => RESTRUCTURE_MAX_TOTAL_BYTES,
   RESTRUCTURE_PLAN_SCHEMA_VERSION: () => RESTRUCTURE_PLAN_SCHEMA_VERSION,
@@ -11179,23 +13489,29 @@ __export(index_exports, {
   buildGraph: () => buildGraph,
   buildVersionIndex: () => buildVersionIndex,
   candidateByteDigest: () => candidateByteDigest,
+  checkProfileDimensionCompleteness: () => checkProfileDimensionCompleteness,
+  checkProjectProfilePacks: () => checkProjectProfilePacks,
+  classifyArtifactDiff: () => classifyArtifactDiff,
   collectChangedPaths: () => collectChangedPaths,
+  composeProfilePacks: () => composeProfilePacks,
   computeCoverageBoundary: () => computeCoverageBoundary,
   computeE2eCoverageStats: () => computeE2eCoverageStats,
   computeImpact: () => computeImpact,
   computeRevisionDigest: () => computeRevisionDigest,
   createModeForUmask: () => createModeForUmask,
+  createProfilePackRegistry: () => createProfilePackRegistry,
   createRestructureRootBinding: () => createRestructureRootBinding,
   createRestructureValidationCallback: () => createRestructureValidationCallback,
   diagnoseConfigDocument: () => diagnoseConfigDocument,
   diagnoseProjectConfig: () => diagnoseProjectConfig,
   digestRestructureValue: () => digestRestructureValue,
-  dirname: () => import_node_path17.dirname,
+  dirname: () => import_node_path19.dirname,
   discoverAndAuditPackets: () => discoverAndAuditPackets,
   discoverTargets: () => discoverTargets,
   doctorArtifactChain: () => doctorArtifactChain,
   ensureRestructureMechanismRoot: () => ensureRestructureMechanismRoot,
-  extname: () => import_node_path17.extname,
+  explainProfilePack: () => explainProfilePack,
+  extname: () => import_node_path19.extname,
   extractInformativeTerms: () => extractInformativeTerms,
   filterGraphByView: () => filterGraphByView,
   formatContextMarkdown: () => formatContextMarkdown,
@@ -11203,7 +13519,9 @@ __export(index_exports, {
   generateE2eRegistry: () => generateE2eRegistry,
   getArtifactTypeMetadata: () => getArtifactTypeMetadata,
   getConfigDiagnostics: () => getConfigDiagnostics,
+  getDefaultProfilePackRegistry: () => getDefaultProfilePackRegistry,
   getExternalEntryInfo: () => getExternalEntryInfo,
+  getProfilePack: () => getProfilePack,
   getTargetArtifactTypes: () => getTargetArtifactTypes,
   inspectRestructure: () => inspectRestructure,
   installManagedHookBlock: () => installManagedHookBlock,
@@ -11213,21 +13531,27 @@ __export(index_exports, {
   isPacketTargetTypeDynamic: () => isPacketTargetTypeDynamic,
   isTargetArtifactType: () => isTargetArtifactType,
   isVersionLockIssueBlocking: () => isVersionLockIssueBlocking,
+  listBuiltInProfilePacks: () => listBuiltInProfilePacks,
   listInboxIdeas: () => listInboxIdeas,
   loadConfig: () => loadConfig,
   loadContract: () => loadContract,
   loadContractCatalog: () => loadContractCatalog,
   loadContractsFromDirectory: () => loadContractsFromDirectory,
   loadFoundationModule: () => loadFoundationModule,
+  loadProfilePackFromFile: () => loadProfilePackFromFile,
   locateSoftwareRecord: () => locateSoftwareRecord,
   markdownRecordHeadings: () => markdownRecordHeadings,
+  matchConfiguredArtifactTypes: () => matchConfiguredArtifactTypes,
   matchInboxIdea: () => matchInboxIdea,
+  matchProfilePacksByAnswers: () => matchProfilePacksByAnswers,
   matchesConfiguredArtifactPath: () => matchesConfiguredArtifactPath,
   nextId: () => nextId,
   normalizeE2eLegacyArtifact: () => normalizeE2eLegacyArtifact,
+  normalizeProfilePacksDeclaration: () => normalizeProfilePacksDeclaration,
   normalizeSha256Digest: () => normalizeSha256Digest,
   normalizeToCanonical: () => normalizeToCanonical,
   observeRestructureJournal: () => observeRestructureJournal,
+  parseProfilePackSpec: () => parseProfilePackSpec,
   parseSafeFrontmatter: () => parseSafeFrontmatter,
   parseTargetSelector: () => parseTargetSelector,
   parseTargetsFile: () => parseTargetsFile,
@@ -11244,6 +13568,7 @@ __export(index_exports, {
   recoverRestructureFileSet: () => recoverRestructureFileSet,
   refreshBidirectionalAlignmentLocks: () => refreshBidirectionalAlignmentLocks,
   refreshVersionLock: () => refreshVersionLock,
+  registerProfilePack: () => registerProfilePack,
   renderBidirectionalAlignmentAuditMarkdown: () => renderBidirectionalAlignmentAuditMarkdown,
   renderBidirectionalAlignmentLockMarkdown: () => renderBidirectionalAlignmentLockMarkdown,
   renderCoverageBoundaryMarkdown: () => renderCoverageBoundaryMarkdown,
@@ -11255,6 +13580,11 @@ __export(index_exports, {
   renderMermaid: () => renderMermaid,
   renderPacketMarkdown: () => renderPacketMarkdown,
   renderPacketPrompt: () => renderPacketPrompt,
+  renderProfileCheckMarkdown: () => renderProfileCheckMarkdown,
+  renderProfileComposeMarkdown: () => renderProfileComposeMarkdown,
+  renderProfileExplainMarkdown: () => renderProfileExplainMarkdown,
+  renderProfileListMarkdown: () => renderProfileListMarkdown,
+  renderRepositoryChangeTriageMarkdown: () => renderRepositoryChangeTriageMarkdown,
   renderTraceVersionMarkdown: () => renderTraceVersionMarkdown,
   renderVersionLockAuditMarkdown: () => renderVersionLockAuditMarkdown,
   renderVersionLockRefreshMarkdown: () => renderVersionLockRefreshMarkdown,
@@ -11273,6 +13603,7 @@ __export(index_exports, {
   runReadProof: () => runReadProof,
   scanArtifacts: () => scanArtifacts,
   traceVersion: () => traceVersion,
+  triageRepositoryChanges: () => triageRepositoryChanges,
   uninstallManagedHookBlock: () => uninstallManagedHookBlock,
   updateVersionLock: () => updateVersionLock,
   validateContractAgainstSchema: () => validateContractAgainstSchema,
@@ -11283,6 +13614,7 @@ __export(index_exports, {
   validatePacketMarkdown: () => validatePacketMarkdown,
   validatePacketPrompt: () => validatePacketPrompt,
   validatePolicyCompatibility: () => validatePolicyCompatibility,
+  validateProfilePack: () => validateProfilePack,
   validateReviewResult: () => validateReviewResult,
   validateScenarioPrdLinkIndex: () => validateScenarioPrdLinkIndex,
   validateScenarioPrdLinks: () => validateScenarioPrdLinks,
@@ -11364,17 +13696,17 @@ function resolveArtifactTypeName(schema, token) {
   return void 0;
 }
 async function loadConfig(root) {
-  const configPath = (0, import_node_path17.join)(root, "artifact-graph.config.yaml");
+  const configPath = (0, import_node_path19.join)(root, "artifact-graph.config.yaml");
   let raw;
   try {
-    raw = await (0, import_promises13.readFile)(configPath, "utf-8");
+    raw = await (0, import_promises15.readFile)(configPath, "utf-8");
   } catch (error) {
     if (error.code === "ENOENT") {
       throw new Error(`required configuration is missing: ${configPath}`);
     }
     throw error;
   }
-  const document = import_js_yaml3.default.load(raw) ?? {};
+  const document = import_js_yaml5.default.load(raw) ?? {};
   const shapeDiagnosis = diagnoseConfigDocument(document);
   if (shapeDiagnosis.errors.length > 0) {
     throw new Error(shapeDiagnosis.errors[0].message);
@@ -11476,7 +13808,7 @@ async function scanArtifacts(root, schema, options = {}) {
         continue;
       }
       scannedFiles.set(file, type);
-      const raw = contentOverrides.has(file) ? contentOverrides.get(file) : await (0, import_promises13.readFile)((0, import_node_path17.join)(root, file), "utf-8");
+      const raw = contentOverrides.has(file) ? contentOverrides.get(file) : await (0, import_promises15.readFile)((0, import_node_path19.join)(root, file), "utf-8");
       const parsed = parseFile(type, file, raw, config);
       const semantic = isJsonOriginalType(type, config) ? { edges: [], diagnostics: [] } : parseConfiguredRelations(type, file, raw, parsed.nodes, config);
       nodes.push(...parsed.nodes);
@@ -11484,7 +13816,7 @@ async function scanArtifacts(root, schema, options = {}) {
       scanDiagnostics.push(...parsed.diagnostics, ...semantic.diagnostics);
     }
   }
-  const absoluteRoot = (0, import_node_path17.isAbsolute)(root) ? root : (0, import_node_path17.resolve)(root);
+  const absoluteRoot = (0, import_node_path19.isAbsolute)(root) ? root : (0, import_node_path19.resolve)(root);
   const graph = buildGraph(nodes, edges, scanDiagnostics, absoluteRoot);
   return resolveMatrixEdges(graph);
 }
@@ -11831,7 +14163,7 @@ async function validateScenarioPrdLinkIndex(root, graph) {
   const indexPath = "artifacts/prd/feature-index.md";
   let raw = "";
   try {
-    raw = await (0, import_promises13.readFile)((0, import_node_path17.join)(root, indexPath), "utf-8");
+    raw = await (0, import_promises15.readFile)((0, import_node_path19.join)(root, indexPath), "utf-8");
   } catch (error) {
     if (error.code === "ENOENT") {
       return [];
@@ -12079,12 +14411,12 @@ function nextId(graph, schema, type, rangeName) {
   throw new Error(`ID range ${type}.${rangeName} is exhausted`);
 }
 async function writeGraphCache(root, graph) {
-  const cacheDir = (0, import_node_path17.join)(root, ".artifact-graph");
-  await (0, import_promises13.mkdir)(cacheDir, { recursive: true });
-  await (0, import_promises13.writeFile)((0, import_node_path17.join)(cacheDir, "index.json"), `${JSON.stringify(graph, null, 2)}
+  const cacheDir = (0, import_node_path19.join)(root, ".artifact-graph");
+  await (0, import_promises15.mkdir)(cacheDir, { recursive: true });
+  await (0, import_promises15.writeFile)((0, import_node_path19.join)(cacheDir, "index.json"), `${JSON.stringify(graph, null, 2)}
 `);
   const { default: Database } = await import("better-sqlite3");
-  const db = new Database((0, import_node_path17.join)(cacheDir, "graph.sqlite"));
+  const db = new Database((0, import_node_path19.join)(cacheDir, "graph.sqlite"));
   try {
     db.exec(`
       DROP TABLE IF EXISTS nodes;
@@ -12380,7 +14712,7 @@ function jsonConfiguredRelations(type, path, record, schema, sourceUid) {
 }
 function parseGenericMarkdown(type, path, raw, schema) {
   const diagnostics = [];
-  const ext = (0, import_node_path17.extname)(path).toLowerCase();
+  const ext = (0, import_node_path19.extname)(path).toLowerCase();
   if (ext !== ".md" && ext !== ".markdown") {
     diagnostics.push(issue(
       "UNSUPPORTED_FORMAT",
@@ -12750,7 +15082,7 @@ function parseDecisions(path, raw) {
 }
 function isTestFile(filePath) {
   const normalized = filePath.replace(/\\/g, "/");
-  const name = (0, import_node_path17.basename)(normalized);
+  const name = (0, import_node_path19.basename)(normalized);
   if (/\.(test|spec)\.[^.]+$/.test(name)) return true;
   if (/(^|\/)(tests|test|__tests__)\//.test(normalized)) return true;
   if (/\w+Tests?\.java$/.test(name)) return true;
@@ -13065,7 +15397,7 @@ function parseE2eTest(path, raw) {
   const starts = extractE2eTestCaseStarts(lines);
   const nodes = [];
   const edges = [];
-  const batch = String(data.test_batch ?? (0, import_node_path17.basename)(path, (0, import_node_path17.extname)(path))).trim();
+  const batch = String(data.test_batch ?? (0, import_node_path19.basename)(path, (0, import_node_path19.extname)(path))).trim();
   const frontmatterScenarios = toArray(data.related_scenarios).map((value) => String(value).trim()).filter(Boolean);
   const scopeFeatures = extractCodes(String(data.scope ?? ""), "feature");
   const frontmatterFeatures = [.../* @__PURE__ */ new Set([...Object.keys(asRecord2(data.ac_coverage)), ...scopeFeatures])];
@@ -13128,7 +15460,7 @@ function parseE2eRegistry(path, raw) {
     data = { parseError: error.message };
   }
   return {
-    nodes: [{ type: "e2e_registry", code: (0, import_node_path17.basename)(path, (0, import_node_path17.extname)(path)), title: "E2E Test Registry", path, line: 1, attrs: data }],
+    nodes: [{ type: "e2e_registry", code: (0, import_node_path19.basename)(path, (0, import_node_path19.extname)(path)), title: "E2E Test Registry", path, line: 1, attrs: data }],
     edges: []
   };
 }
@@ -13855,9 +16187,9 @@ function parseImplementationBlueprint(path, raw) {
   }
   return { nodes, edges };
 }
-function frontmatterEdges(path, featureCode, value, targetType, kind, normalize2 = (target) => String(target).trim()) {
+function frontmatterEdges(path, featureCode, value, targetType, kind, normalize3 = (target) => String(target).trim()) {
   return toArray(value).flatMap((target) => {
-    const code = normalize2(target);
+    const code = normalize3(target);
     if (!code) {
       return [];
     }
@@ -14166,10 +16498,10 @@ async function validateExecutableTraceability(root, config) {
   const tcKeyToFields = /* @__PURE__ */ new Map();
   const mdBatches = /* @__PURE__ */ new Set();
   for (const relPath of e2eFiles) {
-    const raw = await (0, import_promises13.readFile)((0, import_node_path17.join)(root, relPath), "utf-8");
+    const raw = await (0, import_promises15.readFile)((0, import_node_path19.join)(root, relPath), "utf-8");
     const parsed = parseSafeFrontmatter(raw);
     const data = parsed.data;
-    const batch = String(data.test_batch ?? (0, import_node_path17.basename)(relPath, (0, import_node_path17.extname)(relPath))).trim();
+    const batch = String(data.test_batch ?? (0, import_node_path19.basename)(relPath, (0, import_node_path19.extname)(relPath))).trim();
     const lines = raw.split(/\r?\n/);
     const tcStarts = extractE2eTestCaseStarts(lines);
     for (let i = 0; i < tcStarts.length; i += 1) {
@@ -14208,10 +16540,10 @@ async function validateExecutableTraceability(root, config) {
   const tcAnnotationRegex = /\/\/!?\s*@(?:e2e_test|tc)\s+(\S+?)\s+\[(\w+)\]/;
   const tcAnnotationNoLevelRegex = /\/\/!?\s*@(?:e2e_test|tc)\s+(\S+)/;
   for (const specFile of specFiles) {
-    const fullSpecPath = (0, import_node_path17.join)(root, specFile);
+    const fullSpecPath = (0, import_node_path19.join)(root, specFile);
     let content;
     try {
-      content = await (0, import_promises13.readFile)(fullSpecPath, "utf-8");
+      content = await (0, import_promises15.readFile)(fullSpecPath, "utf-8");
     } catch {
       continue;
     }
@@ -14290,7 +16622,7 @@ async function validateExecutableTraceability(root, config) {
       if (entry.testId) {
         let content;
         try {
-          content = await (0, import_promises13.readFile)((0, import_node_path17.join)(root, normalizedRefFile), "utf-8");
+          content = await (0, import_promises15.readFile)((0, import_node_path19.join)(root, normalizedRefFile), "utf-8");
         } catch {
           continue;
         }
@@ -14525,7 +16857,7 @@ async function computeE2eCoverageStats(graph, root, thresholds = {}) {
     let hasActiveE2eRef = false;
     for (const entry of parseExecutableRefLines(execRef)) {
       const normalized = resolveExecutableRefFile(entry.file, allProjectFiles);
-      if (!normalized || !(0, import_node_fs7.existsSync)((0, import_node_path17.join)(root, normalized))) continue;
+      if (!normalized || !(0, import_node_fs8.existsSync)((0, import_node_path19.join)(root, normalized))) continue;
       const accepting = await getAcceptingRunners(root, normalized, runners);
       if (accepting.some((runner) => runner.kind === "e2e")) {
         hasActiveE2eRef = true;
@@ -14584,7 +16916,7 @@ async function computeE2eCoverageStats(graph, root, thresholds = {}) {
   const acCoverageRateByFeature = {};
   const featureAcMap = /* @__PURE__ */ new Map();
   for (const node of featureNodes) {
-    const acs = parseAcceptanceCriteria(await (0, import_promises13.readFile)((0, import_node_path17.join)(root, node.path), "utf-8"));
+    const acs = parseAcceptanceCriteria(await (0, import_promises15.readFile)((0, import_node_path19.join)(root, node.path), "utf-8"));
     featureAcMap.set(node.code, new Set(acs));
   }
   const coveredAcByFeature = /* @__PURE__ */ new Map();
@@ -14632,11 +16964,11 @@ async function generateE2eRegistry(root, opts) {
   const batchIds = /* @__PURE__ */ new Set();
   let totalTestCases = 0;
   for (const file of files) {
-    const filePath = (0, import_node_path17.join)(root, file);
-    const raw = await (0, import_promises13.readFile)(filePath, "utf-8");
+    const filePath = (0, import_node_path19.join)(root, file);
+    const raw = await (0, import_promises15.readFile)(filePath, "utf-8");
     const parsed = parseSafeFrontmatter(raw);
     const data = parsed.data;
-    const batch = String(data.test_batch ?? (0, import_node_path17.basename)(file, (0, import_node_path17.extname)(file))).trim();
+    const batch = String(data.test_batch ?? (0, import_node_path19.basename)(file, (0, import_node_path19.extname)(file))).trim();
     const relPath = file;
     const scope = String(data.scope ?? "").trim();
     const acCoverage = normalizeAcCoverageForRegistry(data.ac_coverage);
@@ -14758,10 +17090,10 @@ async function validatePartialRustEvidence(tcFields, tcKey, root, allFiles) {
     if (!normalizedPath) {
       return { hasValidPartialRust: false, detail: `partial_rust file not found: ${ref.file}` };
     }
-    const fullPath = (0, import_node_path17.join)(root, normalizedPath);
+    const fullPath = (0, import_node_path19.join)(root, normalizedPath);
     let content;
     try {
-      content = await (0, import_promises13.readFile)(fullPath, "utf-8");
+      content = await (0, import_promises15.readFile)(fullPath, "utf-8");
     } catch {
       return { hasValidPartialRust: false, detail: `partial_rust file not found: ${ref.file}` };
     }
@@ -14795,7 +17127,7 @@ function detectTestLevel(specFile, content) {
 }
 function resolveExecutableRefFile(refFile, allFiles) {
   const normalized = refFile.replace(/\\/g, "/").replace(/^\.\//, "");
-  if (!normalized || (0, import_node_path17.isAbsolute)(refFile) || normalized.split("/").includes("..")) {
+  if (!normalized || (0, import_node_path19.isAbsolute)(refFile) || normalized.split("/").includes("..")) {
     return void 0;
   }
   if (allFiles.includes(normalized)) {
@@ -14889,9 +17221,12 @@ async function findConfiguredE2eFiles(root, schema) {
   const patterns = schema.types.e2e_test?.paths ?? [];
   return findFiles(root, patterns);
 }
-function matchesConfiguredArtifactPath(path, schema) {
+function matchConfiguredArtifactTypes(path, schema) {
   const normalizedPath = path.replace(/\\/g, "/").replace(/^\.\//, "");
-  return Object.values(schema.types).some((definition) => definition.paths.some((pattern) => matchesPattern(normalizedPath, pattern)));
+  return Object.entries(schema.types).filter(([, definition]) => definition.paths.some((pattern) => matchesPattern(normalizedPath, pattern))).map(([typeName]) => typeName);
+}
+function matchesConfiguredArtifactPath(path, schema) {
+  return matchConfiguredArtifactTypes(path, schema).length > 0;
 }
 function matchesPattern(file, pattern) {
   if (!pattern.includes("*")) {
@@ -15106,7 +17441,7 @@ function normalizeDesignCode(value) {
   if (!raw) {
     return "";
   }
-  return (0, import_node_path17.basename)(raw, (0, import_node_path17.extname)(raw));
+  return (0, import_node_path19.basename)(raw, (0, import_node_path19.extname)(raw));
 }
 function toUid(type, code) {
   return `${type}:${code}`;
@@ -15382,10 +17717,10 @@ function resolveArtifactContext(graph, opts) {
     }
     if (root) {
       for (const ap of ALWAYS_PRESENT_ITEMS) {
-        const fullPath = (0, import_node_path17.join)(root, ap.path);
+        const fullPath = (0, import_node_path19.join)(root, ap.path);
         let stat2;
         try {
-          stat2 = (0, import_node_fs7.statSync)(fullPath);
+          stat2 = (0, import_node_fs8.statSync)(fullPath);
         } catch {
           stat2 = null;
         }
@@ -15415,7 +17750,7 @@ function resolveArtifactContext(graph, opts) {
           }
         } else {
           try {
-            (0, import_node_fs7.accessSync)(fullPath, import_node_fs7.constants.R_OK);
+            (0, import_node_fs8.accessSync)(fullPath, import_node_fs8.constants.R_OK);
           } catch {
             const msg = `Required baseline artifact is not readable: ${ap.path}`;
             if (!missing.includes(msg)) {
@@ -15624,14 +17959,14 @@ function formatContextMarkdown(manifest) {
   }
   return lines.join("\n");
 }
-var import_gray_matter, import_js_yaml3, import_node_fs7, import_promises13, import_node_path17, configDiagnosticsBySchema, SAFE_FRONTMATTER_LANGS, DISABLED_FRONTMATTER_ENGINE, SAFE_FRONTMATTER_OPTIONS, DEFAULT_ALLOWED_EDGES, TARGET_ARTIFACT_TYPES, NON_TARGET_ROLES, DEFAULT_SCHEMA, SPECIALIZED_PARSER_TYPES, EMPTY_RELATION_FIELD_VALUES, VALID_TC_STATUSES, VALID_CHAIN_TYPES, DEPRECATED_CHAIN_TYPE_ALIASES, CONTEXT_CATEGORIES, TIER_ORDER;
+var import_gray_matter, import_js_yaml5, import_node_fs8, import_promises15, import_node_path19, configDiagnosticsBySchema, SAFE_FRONTMATTER_LANGS, DISABLED_FRONTMATTER_ENGINE, SAFE_FRONTMATTER_OPTIONS, DEFAULT_ALLOWED_EDGES, TARGET_ARTIFACT_TYPES, NON_TARGET_ROLES, DEFAULT_SCHEMA, SPECIALIZED_PARSER_TYPES, EMPTY_RELATION_FIELD_VALUES, VALID_TC_STATUSES, VALID_CHAIN_TYPES, DEPRECATED_CHAIN_TYPE_ALIASES, CONTEXT_CATEGORIES, TIER_ORDER;
 var init_index = __esm({
   "src/index.ts"() {
     import_gray_matter = __toESM(require("gray-matter"), 1);
-    import_js_yaml3 = __toESM(require("js-yaml"), 1);
-    import_node_fs7 = require("fs");
-    import_promises13 = require("fs/promises");
-    import_node_path17 = require("path");
+    import_js_yaml5 = __toESM(require("js-yaml"), 1);
+    import_node_fs8 = require("fs");
+    import_promises15 = require("fs/promises");
+    import_node_path19 = require("path");
     init_packet_constants();
     init_packet_validator();
     init_glob_matcher();
@@ -15660,6 +17995,8 @@ var init_index = __esm({
     init_restructure_file_set();
     init_restructure_software();
     init_bidirectional_alignment();
+    init_profile_pack_registry();
+    init_semantic_change_triage();
     configDiagnosticsBySchema = /* @__PURE__ */ new WeakMap();
     SAFE_FRONTMATTER_LANGS = /* @__PURE__ */ new Set(["", "yaml", "yml", "json"]);
     DISABLED_FRONTMATTER_ENGINE = {
@@ -15673,8 +18010,8 @@ var init_index = __esm({
     SAFE_FRONTMATTER_OPTIONS = {
       engines: {
         yaml: {
-          parse: (str) => import_js_yaml3.default.load(str) ?? {},
-          stringify: (data) => import_js_yaml3.default.dump(data)
+          parse: (str) => import_js_yaml5.default.load(str) ?? {},
+          stringify: (data) => import_js_yaml5.default.dump(data)
         },
         json: {
           parse: (str) => JSON.parse(str) ?? {},
@@ -15842,6 +18179,7 @@ var init_index = __esm({
 init_index();
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  ALL_COMPLETENESS_DIMENSIONS,
   ALWAYS_PRESENT,
   BASELINE_CONSTRAINTS,
   BASELINE_CONSTRAINTS_COUNT,
@@ -15863,6 +18201,8 @@ init_index();
   MIN_PROMPT_CHARS,
   PORTFOLIO_ALLOCATIONS_PATH,
   PROFESSIONAL_CONCLUSION_OBJECT,
+  ProfilePackError,
+  ProfilePackRegistry,
   RESTRUCTURE_MAX_OPERATIONS,
   RESTRUCTURE_MAX_TOTAL_BYTES,
   RESTRUCTURE_PLAN_SCHEMA_VERSION,
@@ -15893,12 +18233,17 @@ init_index();
   buildGraph,
   buildVersionIndex,
   candidateByteDigest,
+  checkProfileDimensionCompleteness,
+  checkProjectProfilePacks,
+  classifyArtifactDiff,
   collectChangedPaths,
+  composeProfilePacks,
   computeCoverageBoundary,
   computeE2eCoverageStats,
   computeImpact,
   computeRevisionDigest,
   createModeForUmask,
+  createProfilePackRegistry,
   createRestructureRootBinding,
   createRestructureValidationCallback,
   diagnoseConfigDocument,
@@ -15909,6 +18254,7 @@ init_index();
   discoverTargets,
   doctorArtifactChain,
   ensureRestructureMechanismRoot,
+  explainProfilePack,
   extname,
   extractInformativeTerms,
   filterGraphByView,
@@ -15917,7 +18263,9 @@ init_index();
   generateE2eRegistry,
   getArtifactTypeMetadata,
   getConfigDiagnostics,
+  getDefaultProfilePackRegistry,
   getExternalEntryInfo,
+  getProfilePack,
   getTargetArtifactTypes,
   inspectRestructure,
   installManagedHookBlock,
@@ -15927,21 +18275,27 @@ init_index();
   isPacketTargetTypeDynamic,
   isTargetArtifactType,
   isVersionLockIssueBlocking,
+  listBuiltInProfilePacks,
   listInboxIdeas,
   loadConfig,
   loadContract,
   loadContractCatalog,
   loadContractsFromDirectory,
   loadFoundationModule,
+  loadProfilePackFromFile,
   locateSoftwareRecord,
   markdownRecordHeadings,
+  matchConfiguredArtifactTypes,
   matchInboxIdea,
+  matchProfilePacksByAnswers,
   matchesConfiguredArtifactPath,
   nextId,
   normalizeE2eLegacyArtifact,
+  normalizeProfilePacksDeclaration,
   normalizeSha256Digest,
   normalizeToCanonical,
   observeRestructureJournal,
+  parseProfilePackSpec,
   parseSafeFrontmatter,
   parseTargetSelector,
   parseTargetsFile,
@@ -15958,6 +18312,7 @@ init_index();
   recoverRestructureFileSet,
   refreshBidirectionalAlignmentLocks,
   refreshVersionLock,
+  registerProfilePack,
   renderBidirectionalAlignmentAuditMarkdown,
   renderBidirectionalAlignmentLockMarkdown,
   renderCoverageBoundaryMarkdown,
@@ -15969,6 +18324,11 @@ init_index();
   renderMermaid,
   renderPacketMarkdown,
   renderPacketPrompt,
+  renderProfileCheckMarkdown,
+  renderProfileComposeMarkdown,
+  renderProfileExplainMarkdown,
+  renderProfileListMarkdown,
+  renderRepositoryChangeTriageMarkdown,
   renderTraceVersionMarkdown,
   renderVersionLockAuditMarkdown,
   renderVersionLockRefreshMarkdown,
@@ -15987,6 +18347,7 @@ init_index();
   runReadProof,
   scanArtifacts,
   traceVersion,
+  triageRepositoryChanges,
   uninstallManagedHookBlock,
   updateVersionLock,
   validateContractAgainstSchema,
@@ -15997,6 +18358,7 @@ init_index();
   validatePacketMarkdown,
   validatePacketPrompt,
   validatePolicyCompatibility,
+  validateProfilePack,
   validateReviewResult,
   validateScenarioPrdLinkIndex,
   validateScenarioPrdLinks,

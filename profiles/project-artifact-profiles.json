@@ -10,7 +10,7 @@
       "extends": "common_minimum",
       "additional_types": [
         "agent_skill",
-        "e2e_test"
+        "skill_test_plan"
       ]
     }
   },
@@ -104,6 +104,15 @@
         "skill-plugin"
       ],
       "condition": "项目承担发布与分发职责时采用适用的发布治理制品；读取清单不会启用该类型。"
+    },
+    {
+      "type": "e2e_test",
+      "project_shapes": [
+        "web",
+        "desktop",
+        "skill-plugin"
+      ],
+      "condition": "仅当项目包含浏览器/Web 界面或真实端到端界面链路时按条件采用（纯技能项目默认使用 skill_test_plan 与 skill-family-test，不强制启用 Web e2e_test）；读取清单不会启用该类型。"
     }
   ]
 }

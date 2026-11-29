@@ -104,7 +104,7 @@ const profiles = require('artifact-graph/project-artifact-profiles');
 
 `common_minimum` contains exactly three types: `feature`, `scenario`, and `design`.
 
-The only approved `project_standards` key is `skill-plugin`. It `extends` `common_minimum` and adds exactly two types: `agent_skill` and `e2e_test`.
+The only approved `project_standards` key is `skill-plugin`. It `extends` `common_minimum` and adds two standard types: `agent_skill` and `skill_test_plan` (`e2e_test` is a conditional capability when real browser/Web UI verification is present).
 
 `lifecycle` and `conditional` entries describe adoption-stage and capability conditions. Stage items and capability items remain candidates. Reading the JSON does not enable project types.
 
@@ -193,7 +193,8 @@ A release file stores several method ids in a string array. `method:METH-1` is r
 - Build implementation context with `artifact-graph context` or `artifact-graph packet`.
 - Add `--view current|planned|history|all` to `query`, `context`, or `packet` when a project maps
   statuses through `statusViews`. The default stays compatible with the unfiltered graph.
-- Inspect change impact without refreshing locks with `artifact-graph impact --worktree`.
+- Inspect change impact without refreshing locks with `artifact-graph impact --worktree` (add `--triage` or run `artifact-graph triage` to separate editorial prose polish from substantive rule or contract changes).
+- Manage pluggable domain profile packs (`skill-family`, `software-engineering`, `portfolio-governance`) and multi-profile composition with `artifact-graph profile`.
 - Report graph health, scan mapping, and the limits of behavior/release evidence with
   `artifact-graph coverage`. The command does not infer successful verification or publication.
 - Keep traceability freshness with `artifact-graph version-lock refresh` and `audit`. Tagged `.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`/`.py` test files must contain real test cases or assertions; comment-only empty shells are rejected.
