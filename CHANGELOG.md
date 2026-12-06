@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 1.4.0
+
+### Added
+
+- Added the official built-in `process-governance` domain profile pack (`packages/artifact-graph/profiles/packs/process-governance.json`, exported as `artifact-graph/profile-packs/process-governance`, `R25`) with `lightweight` and `standard` tiers, 8 artifact node types, 14 directed edges, 5 `skillBindings`, and 5 blocking `exitGates` for `flow-architect` process governance and offline meeting-package feedback loops.
+- Extended `artifact-graph profile` (`list`, `explain`, `compose`, `check`, and recommendation) to discover and compose the `process-governance` pack alongside `skill-family`, `software-engineering`, and `portfolio-governance`.
+
+### Changed
+
+- Synchronized release coordinates in lockstep with `artifact-chain-assistant` 1.4.0.
+
 ## 1.3.0
 
 ### Added

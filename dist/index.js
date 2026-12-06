@@ -1472,6 +1472,18 @@ var init_profile_pack_registry = __esm({
               b.score += 3.5;
               b.signals.push("\u6D89\u53CA\u591A\u4ED3\u7EDF\u7B79\u5206\u914D\u4E0E\u8DE8\u4ED3\u56DE\u6307\u6CBB\u7406");
             }
+          } else if (pack.id === "process-governance") {
+            if (answers.needsProcessModeling) {
+              if (answers.complexity === "lightweight") {
+                const b = ensureTier("lightweight");
+                b.score += 3;
+                b.signals.push("\u8F7B\u91CF\u4E1A\u52A1\u6D41\u7A0B\u73B0\u72B6\u68B3\u7406\uFF08lightweight\uFF09");
+              } else {
+                const b = ensureTier("standard");
+                b.score += 3;
+                b.signals.push("\u4F01\u4E1A\u4E1A\u52A1\u6D41\u7A0B\u6CBB\u7406\u4E0E\u8054\u5408\u8BC4\u5BA1\u5F52\u6863\uFF08standard\uFF09");
+              }
+            }
           }
           const recommendedAddons = [];
           if (pack.id === "software-engineering") {

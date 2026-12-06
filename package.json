@@ -1,6 +1,6 @@
 {
   "name": "artifact-graph",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Git-native Markdown artifact graph scanner and validator",
   "license": "Apache-2.0",
   "type": "module",
@@ -36,6 +36,7 @@
     "./profile-packs/skill-family": "./profiles/packs/skill-family.json",
     "./profile-packs/software-engineering": "./profiles/packs/software-engineering.json",
     "./profile-packs/portfolio-governance": "./profiles/packs/portfolio-governance.json",
+    "./profile-packs/process-governance": "./profiles/packs/process-governance.json",
     "./contracts/e2e-test/schema.json": "./contracts/e2e-test/schema.json"
   },
   "engines": {

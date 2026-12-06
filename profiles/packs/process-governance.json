@@ -1,0 +1,374 @@
+{
+  "schemaVersion": "1.0",
+  "id": "process-governance",
+  "version": "1.0.0",
+  "title": "企业业务流程治理与架构评审画像包",
+  "summary": "面向企业业务流程现状梳理、L5 BPMN 2.0 建模、单文件离线可编辑 HTML 会议包与分层架构联合评审归档的治理画像；严格遵守 flow-architect 原典铁律：原始制度零改动、证据缺失保留断点转 OPEN 待拍板项（禁臆造补线）、离线会议包采用 2.2.0 FINAL 完整载荷回传更新流程图/流程卡片/活动一览表/决定报告。",
+  "defaultTier": "standard",
+  "selectionSignals": [
+    {
+      "id": "lightweight-process-discovery",
+      "label": "轻量整理现状业务制度与访谈材料，沉淀结构化知识包与流程初稿而不急于全套归档",
+      "keywords": [
+        "轻量流程",
+        "现状梳理",
+        "知识包",
+        "流程初稿",
+        "organize-knowledge",
+        "draft-process",
+        "快速梳理"
+      ],
+      "recommendedTier": "lightweight",
+      "weight": 1.4
+    },
+    {
+      "id": "enterprise-process-governance",
+      "label": "面向企业级 L3-L6 流程架构治理、L5 BPMN 建模、离线 HTML 会议包两轮拍板与全维度联合评审归档",
+      "keywords": [
+        "流程治理",
+        "process-governance",
+        "流程架构",
+        "流程评审",
+        "bpmn",
+        "sop",
+        "会议包",
+        "活动一览表",
+        "flow-architect",
+        "2.2.0"
+      ],
+      "recommendedTier": "standard",
+      "weight": 1.6
+    }
+  ],
+  "tiers": {
+    "lightweight": {
+      "title": "轻量流程梳理档（lightweight）",
+      "summary": "在原始制度零改动的前提下，串联流程治理诉求、现状知识包、L5 BPMN 流程初稿与联合评审回执；证据缺失处如实保留断点转为 OPEN 待拍板项，严禁臆造补线。",
+      "includedNodes": [
+        "requirement",
+        "process_knowledge",
+        "bpmn_process",
+        "process_review_receipt"
+      ],
+      "manualConfirmations": [
+        "首轮确认：核对现状知识包边界与 OPEN 待拍板断点清单",
+        "终轮确认：审阅 L5 BPMN 流程初稿与只读联合评审回执"
+      ],
+      "conditionalNodes": [
+        {
+          "type": "meeting_package",
+          "condition": "需要业务干系人离线评审并记录结构决定时编译单文件 HTML 会议包"
+        }
+      ],
+      "exitGates": [
+        "gate-validate",
+        "gate-source-immutability-and-open-gaps",
+        "gate-process-integrated-review"
+      ]
+    },
+    "standard": {
+      "title": "标准流程评审归档档（standard）",
+      "summary": "从轻量梳理档无损升档，补齐跨角色用户故事、L5 活动一览表与流程卡片、单文件离线可编辑 HTML 会议包（采用 2.2.0 FINAL 完整载荷回传更新流程图/卡片/活动表/决定报告）及版本锁归档门禁。",
+      "extendsTier": "lightweight",
+      "includedNodes": [
+        "requirement",
+        "user_story",
+        "process_knowledge",
+        "activity_table",
+        "bpmn_process",
+        "meeting_package",
+        "process_review_receipt"
+      ],
+      "conditionalNodes": [
+        {
+          "type": "sop_scenario",
+          "condition": "涉及 L6 任务颗粒度拆解或标准操作规程（SOP）六信号场景分叉时启用"
+        }
+      ],
+      "exitGates": [
+        "gate-validate",
+        "gate-source-immutability-and-open-gaps",
+        "gate-meeting-payload-2-2-0-final",
+        "gate-process-integrated-review",
+        "gate-version-lock"
+      ]
+    }
+  },
+  "artifactNodes": [
+    {
+      "type": "requirement",
+      "displayName": "流程治理诉求",
+      "dimension": "value",
+      "required": true,
+      "description": "记录业务流程治理目标、痛点来源与改进处置台账。",
+      "defaultPaths": ["artifacts/requirements/**/*.md"]
+    },
+    {
+      "type": "user_story",
+      "displayName": "跨角色业务用户故事",
+      "dimension": "value",
+      "required": false,
+      "description": "刻画流程参与角色的真实行动、协作交接与业务价值验收条件。",
+      "defaultPaths": ["artifacts/user-stories/**/*.md"]
+    },
+    {
+      "type": "process_knowledge",
+      "displayName": "现状流程知识包",
+      "dimension": "ontology",
+      "required": true,
+      "description": "由 flow-architect-organize-knowledge 抽取的权威知识底账（knowledge.json 与五类视图 overview.md）；原始制度零改动，跨源口径冲突并列保留转待裁决项。",
+      "defaultPaths": [
+        "artifacts/processes/knowledge/**/*.json",
+        "artifacts/processes/knowledge/**/*.md"
+      ]
+    },
+    {
+      "type": "activity_table",
+      "displayName": "L5 活动一览表与流程卡片",
+      "dimension": "ontology",
+      "required": false,
+      "description": "定义单一主角色、活动输入输出（IPO）、良品条件与主从任务绑定；证据缺失保留断点转 OPEN 待拍板项，禁臆造补线。",
+      "defaultPaths": [
+        "artifacts/processes/activities/**/*.md",
+        "artifacts/processes/cards/**/*.md"
+      ]
+    },
+    {
+      "type": "bpmn_process",
+      "displayName": "L5 BPMN 流程模型",
+      "dimension": "methodology",
+      "required": true,
+      "description": "由 flow-architect-draft-process 确定性编译的 L5 BPMN 2.0 XML 与草稿定义；断开有据子图如实保留并以未连接起止事件转 OPEN 待拍板项，严禁臆造补线或虚构网关。",
+      "defaultPaths": [
+        "artifacts/processes/bpmn/**/*.json",
+        "artifacts/processes/bpmn/**/*.md"
+      ]
+    },
+    {
+      "type": "meeting_package",
+      "displayName": "离线会议包与决定载荷",
+      "dimension": "methodology",
+      "required": false,
+      "description": "由 flow-architect-build-meeting-package 编译的单文件离线可编辑 HTML 会议包及会后锁定的 2.2.0 FINAL 完整载荷 JSON，回传消费后同步更新流程图、流程卡片、活动一览表与决定报告。",
+      "defaultPaths": [
+        "artifacts/processes/meetings/**/*.json",
+        "artifacts/processes/meetings/**/*.md"
+      ]
+    },
+    {
+      "type": "process_review_receipt",
+      "displayName": "流程架构与图表联合评审回执",
+      "dimension": "epistemology",
+      "required": true,
+      "description": "由 flow-architect-flow-review-integrated 产出的分层架构、BPMN 规范、活动—BPMN 交叉一致性及高危发现独立证伪复核裁决回执（review-verdict.json 与汇总报告）。",
+      "defaultPaths": [
+        "artifacts/processes/reviews/**/*.json",
+        "artifacts/processes/reviews/**/*.md"
+      ]
+    },
+    {
+      "type": "sop_scenario",
+      "displayName": "SOP 场景操作规程",
+      "dimension": "ontology",
+      "required": false,
+      "description": "条件节点：承载 L6 任务序列与标准操作规程（SOP）六信号分叉场景。",
+      "defaultPaths": ["artifacts/processes/sop/**/*.md"]
+    }
+  ],
+  "allowedEdges": [
+    {
+      "from": "user_story",
+      "to": "requirement",
+      "kind": "references",
+      "description": "跨角色用户故事承接流程治理诉求"
+    },
+    {
+      "from": "process_knowledge",
+      "to": "requirement",
+      "kind": "references",
+      "description": "现状知识包围绕治理诉求采集与归集证据"
+    },
+    {
+      "from": "activity_table",
+      "to": "process_knowledge",
+      "kind": "references",
+      "description": "L5 活动一览表与流程卡片源自现状知识包事实"
+    },
+    {
+      "from": "sop_scenario",
+      "to": "activity_table",
+      "kind": "references",
+      "description": "SOP 场景规程细化活动与任务序列"
+    },
+    {
+      "from": "bpmn_process",
+      "to": "process_knowledge",
+      "kind": "implements",
+      "description": "L5 BPMN 流程模型基于知识包确定性编译"
+    },
+    {
+      "from": "bpmn_process",
+      "to": "activity_table",
+      "kind": "implements",
+      "description": "L5 BPMN 流程模型与活动一览表保持主从与泳道对齐"
+    },
+    {
+      "from": "bpmn_process",
+      "to": "requirement",
+      "kind": "references",
+      "description": "L5 BPMN 流程模型追溯原始治理诉求"
+    },
+    {
+      "from": "meeting_package",
+      "to": "bpmn_process",
+      "kind": "references",
+      "description": "离线会议包编译自 V2 流程草稿并通过 2.2.0 FINAL 载荷回传更新流程图"
+    },
+    {
+      "from": "meeting_package",
+      "to": "activity_table",
+      "kind": "references",
+      "description": "离线会议包承载并回传更新流程卡片与活动一览表"
+    },
+    {
+      "from": "process_review_receipt",
+      "to": "process_knowledge",
+      "kind": "verifies",
+      "description": "联合评审核验知识回溯与原始制度零改动"
+    },
+    {
+      "from": "process_review_receipt",
+      "to": "activity_table",
+      "kind": "verifies",
+      "description": "联合评审核验活动一览表与 BPMN 交叉一致性"
+    },
+    {
+      "from": "process_review_receipt",
+      "to": "bpmn_process",
+      "kind": "verifies",
+      "description": "联合评审核验 BPMN 结构、视觉规范及 OPEN 断点零臆造补线"
+    },
+    {
+      "from": "process_review_receipt",
+      "to": "meeting_package",
+      "kind": "verifies",
+      "description": "联合评审核验 2.2.0 FINAL 完整载荷消费后的决定报告与四件套一致性"
+    },
+    {
+      "from": "process_review_receipt",
+      "to": "requirement",
+      "kind": "covers",
+      "description": "联合评审回执闭环覆盖流程治理诉求"
+    }
+  ],
+  "skillBindings": {
+    "generate": [
+      {
+        "skillFamily": "artifact-chain-assistant",
+        "entry": "artifact-chain-requirements",
+        "surface": "general",
+        "purpose": "登记流程治理诉求与处置台账"
+      },
+      {
+        "skillFamily": "artifact-user-story",
+        "entry": "user-story",
+        "surface": "general",
+        "purpose": "整理跨角色业务用户故事与 SOP 逆推"
+      },
+      {
+        "skillFamily": "flow-architect",
+        "entry": "flow-architect-organize-knowledge",
+        "surface": "general",
+        "purpose": "原始制度零改动前提下整理结构化现状知识包与五类视图，跨源冲突并列保留"
+      },
+      {
+        "skillFamily": "flow-architect",
+        "entry": "flow-architect-draft-process",
+        "surface": "general",
+        "purpose": "生成 L5 BPMN 流程初稿或消费 2.2.0 FINAL 完整载荷推进成稿；证据缺失保留断点转 OPEN 待拍板项（禁臆造补线）"
+      },
+      {
+        "skillFamily": "flow-architect",
+        "entry": "flow-architect-build-meeting-package",
+        "surface": "general",
+        "purpose": "零 LLM 编译单文件离线 HTML 会议包，支持导出 2.2.0 FINAL 完整载荷回传更新流程图/卡片/活动表/决定报告"
+      }
+    ],
+    "deterministicCheck": [
+      {
+        "skillFamily": "artifact-graph",
+        "entry": "artifact-graph validate",
+        "surface": "general",
+        "purpose": "校验流程治理制品图结构与关系闭合"
+      },
+      {
+        "skillFamily": "artifact-graph",
+        "entry": "artifact-graph version-lock audit",
+        "surface": "general",
+        "purpose": "校验流程制品与联合评审回执的版本锁新鲜度"
+      }
+    ],
+    "independentReview": [
+      {
+        "skillFamily": "flow-architect",
+        "entry": "flow-architect-flow-review-integrated",
+        "surface": "general",
+        "purpose": "执行分层架构、BPMN 图表、活动一览表交叉一致性联合评审及高危发现独立证伪复核（原始制度零改动）"
+      },
+      {
+        "skillFamily": "artifact-chain-assistant",
+        "entry": "artifact-review",
+        "surface": "general",
+        "purpose": "通用治理需求与用户故事独立语义审阅"
+      }
+    ],
+    "test": [
+      {
+        "skillFamily": "flow-architect",
+        "entry": "flow-architect-flow-review-integrated",
+        "surface": "general",
+        "purpose": "核验架构与图表双向一致性、证据缺失保留 OPEN 待拍板断点（零臆造补线）及 2.2.0 FINAL 完整载荷更新闭环"
+      }
+    ],
+    "release": [
+      {
+        "skillFamily": "artifact-chain-assistant",
+        "entry": "artifact-audit",
+        "surface": "general",
+        "purpose": "评审归档前执行制品链健康度与图专业证明只读审计"
+      }
+    ]
+  },
+  "exitGates": [
+    {
+      "id": "gate-validate",
+      "title": "流程治理制品图结构校验",
+      "check": "artifact-graph validate --format json",
+      "blocking": true
+    },
+    {
+      "id": "gate-source-immutability-and-open-gaps",
+      "title": "原始制度零改动与 OPEN 待拍板断点守卫（禁臆造补线）",
+      "check": "flow-architect-draft-process --dry-run (原始制度零改动；证据缺失保留断点转 OPEN 待拍板项，禁臆造补线)",
+      "blocking": true
+    },
+    {
+      "id": "gate-meeting-payload-2-2-0-final",
+      "title": "离线会议包 2.2.0 FINAL 完整载荷回传闭环",
+      "check": "flow-architect-build-meeting-package / consume-meeting-decisions.mjs (采用 2.2.0 FINAL 完整载荷回传更新流程图/卡片/活动表/决定报告)",
+      "blocking": true
+    },
+    {
+      "id": "gate-process-integrated-review",
+      "title": "分层架构与 BPMN 联合评审及高危证伪复核通过",
+      "check": "flow-architect-flow-review-integrated",
+      "blocking": true
+    },
+    {
+      "id": "gate-version-lock",
+      "title": "流程治理版本锁新鲜度审计",
+      "check": "artifact-graph version-lock audit --format json",
+      "blocking": true
+    }
+  ]
+}
