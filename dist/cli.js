@@ -7532,8 +7532,9 @@ var init_hook_installer = __esm({
 });
 
 // src/inbox.ts
+import { randomUUID as randomUUID2 } from "crypto";
 import { lstatSync as lstatSync2, readlinkSync, realpathSync as realpathSync4 } from "fs";
-import { lstat as lstat2, mkdir as mkdir4, open as open2, readFile as readFile5, readdir as readdir2 } from "fs/promises";
+import { lstat as lstat2, mkdir as mkdir4, open as open2, readFile as readFile5, readdir as readdir2, rename as rename2, unlink as unlink2 } from "fs/promises";
 import { basename as basename3, dirname as dirname6, isAbsolute as isAbsolute8, join as join10, relative as relative6, resolve as resolve8, sep } from "path";
 function canonicalizePathWithMissingTail(targetPath, depth = 0) {
   if (depth > 16) {
@@ -7603,16 +7604,333 @@ function resolveInboxFilePath(root = process.cwd(), inboxPath) {
   }
   return candidate;
 }
-async function readInboxIdeasFile(inboxFilePath) {
+function validatePositiveIntegerOption(value, flagName, defaultValue) {
+  if (value === void 0) return defaultValue;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new InboxError("INBOX_INVALID_INPUT", `\u53C2\u6570 ${flagName} \u5FC5\u987B\u4E3A\u6B63\u6574\u6570\uFF08\u6536\u5230\uFF1A${String(value)}\uFF09\u3002`);
+  }
+  return value;
+}
+function getInboxLockFilePath(inboxFilePath) {
+  return `${inboxFilePath}.lock`;
+}
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = error.code;
+    if (code === "EPERM") return true;
+    return false;
+  }
+}
+async function sleepMs(ms) {
+  if (ms <= 0) return;
+  await new Promise((resolvePromise) => {
+    setTimeout(resolvePromise, ms);
+  });
+}
+function parseLockRecord(raw) {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    if (typeof parsed.pid !== "number" || !Number.isInteger(parsed.pid) || parsed.pid <= 0 || typeof parsed.token !== "string" || parsed.token.length === 0) {
+      return null;
+    }
+    return {
+      schemaVersion: 1,
+      pid: parsed.pid,
+      token: parsed.token,
+      acquiredAt: typeof parsed.acquiredAt === "string" ? parsed.acquiredAt : "",
+      inboxPath: typeof parsed.inboxPath === "string" ? parsed.inboxPath : ""
+    };
+  } catch {
+    return null;
+  }
+}
+async function assertNoInboxSymlinks(workspaceRoot, targetPath, options = {}) {
+  const rootResolved = resolve8(workspaceRoot);
+  const targetResolved = resolve8(targetPath);
+  try {
+    const rootStat = await lstat2(rootResolved);
+    if (rootStat.isSymbolicLink()) {
+      throw new InboxError("INBOX_SYMLINK_FORBIDDEN", `\u5DE5\u4F5C\u533A\u6839\u76EE\u5F55\u7981\u6B62\u4E3A\u7B26\u53F7\u94FE\u63A5\uFF1A${rootResolved}`);
+    }
+    if (!rootStat.isDirectory()) {
+      throw new InboxError("INBOX_INVALID_INPUT", `\u5DE5\u4F5C\u533A\u6839\u76EE\u5F55\u4E0D\u662F\u6709\u6548\u76EE\u5F55\uFF1A${rootResolved}`);
+    }
+  } catch (error) {
+    if (error instanceof InboxError) throw error;
+    if (error.code !== "ENOENT") throw error;
+  }
+  const rel = relative6(rootResolved, targetResolved);
+  if (rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute8(rel)) {
+    const segments = rel.split(sep).filter(Boolean);
+    let current = rootResolved;
+    for (let i = 0; i < segments.length; i += 1) {
+      current = join10(current, segments[i]);
+      const isLeaf = i === segments.length - 1;
+      try {
+        const stat3 = await lstat2(current);
+        if (stat3.isSymbolicLink()) {
+          throw new InboxError("INBOX_SYMLINK_FORBIDDEN", `\u9700\u6C42\u6C60\u8DEF\u5F84\u7981\u6B62\u5305\u542B\u7B26\u53F7\u94FE\u63A5\uFF1A${current}`);
+        }
+        if (!isLeaf && !stat3.isDirectory()) {
+          throw new InboxError("INBOX_INVALID_INPUT", `\u9700\u6C42\u6C60\u7236\u8DEF\u5F84\u4E0D\u662F\u6709\u6548\u76EE\u5F55\uFF1A${current}`);
+        }
+        if (isLeaf && !stat3.isFile()) {
+          throw new InboxError("INBOX_INVALID_INPUT", `\u9700\u6C42\u6C60\u76EE\u6807\u8DEF\u5F84\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A${current}`);
+        }
+      } catch (error) {
+        if (error instanceof InboxError) throw error;
+        const code = error.code;
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          break;
+        }
+        throw error;
+      }
+    }
+  }
+  if (options.checkLockFile) {
+    const lockPath = getInboxLockFilePath(targetResolved);
+    try {
+      const lockStat = await lstat2(lockPath);
+      if (lockStat.isSymbolicLink() || lockStat.isDirectory()) {
+        throw new InboxError("INBOX_SYMLINK_FORBIDDEN", `\u9700\u6C42\u6C60\u9501\u6587\u4EF6\u7981\u6B62\u4E3A\u7B26\u53F7\u94FE\u63A5\u6216\u76EE\u5F55\uFF1A${lockPath}`);
+      }
+      if (!lockStat.isFile()) {
+        throw new InboxError("INBOX_INVALID_INPUT", `\u9700\u6C42\u6C60\u9501\u6587\u4EF6\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A${lockPath}`);
+      }
+    } catch (error) {
+      if (error instanceof InboxError) throw error;
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+}
+async function tryReclaimStaleLock(lockPath, staleLockMs) {
+  let initialStat;
+  try {
+    initialStat = await lstat2(lockPath);
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    throw error;
+  }
+  if (initialStat.isSymbolicLink() || initialStat.isDirectory()) {
+    throw new InboxError("INBOX_SYMLINK_FORBIDDEN", `\u9700\u6C42\u6C60\u9501\u6587\u4EF6\u7981\u6B62\u4E3A\u7B26\u53F7\u94FE\u63A5\u6216\u76EE\u5F55\uFF1A${lockPath}`);
+  }
+  if (!initialStat.isFile()) {
+    throw new InboxError("INBOX_INVALID_INPUT", `\u9700\u6C42\u6C60\u9501\u6587\u4EF6\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A${lockPath}`);
+  }
+  const ageMs = Date.now() - initialStat.mtimeMs;
+  if (ageMs < staleLockMs) {
+    return false;
+  }
+  let initialRaw;
+  try {
+    initialRaw = await readFile5(lockPath, "utf-8");
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    throw error;
+  }
+  const parsed = parseLockRecord(initialRaw);
+  const canReclaimDeadPid = parsed !== null && !isPidAlive(parsed.pid);
+  const canReclaimCorrupt = parsed === null && ageMs >= staleLockMs * 2;
+  if (!canReclaimDeadPid && !canReclaimCorrupt) {
+    return false;
+  }
+  try {
+    const confirmStat = await lstat2(lockPath);
+    if (confirmStat.isSymbolicLink() || confirmStat.isDirectory()) {
+      throw new InboxError("INBOX_SYMLINK_FORBIDDEN", `\u9700\u6C42\u6C60\u9501\u6587\u4EF6\u7981\u6B62\u4E3A\u7B26\u53F7\u94FE\u63A5\u6216\u76EE\u5F55\uFF1A${lockPath}`);
+    }
+    if (!confirmStat.isFile()) {
+      throw new InboxError("INBOX_INVALID_INPUT", `\u9700\u6C42\u6C60\u9501\u6587\u4EF6\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A${lockPath}`);
+    }
+    if (confirmStat.mtimeMs !== initialStat.mtimeMs || confirmStat.size !== initialStat.size) {
+      return false;
+    }
+    const confirmRaw = await readFile5(lockPath, "utf-8");
+    if (confirmRaw !== initialRaw) {
+      return false;
+    }
+    await unlink2(lockPath);
+    return true;
+  } catch (error) {
+    if (error instanceof InboxError) throw error;
+    if (error.code === "ENOENT") return true;
+    throw error;
+  }
+}
+async function withInboxFileLock(inboxFilePath, fn, options = {}) {
+  const lockTimeoutMs = validatePositiveIntegerOption(options.lockTimeoutMs, "--lock-timeout-ms", DEFAULT_LOCK_TIMEOUT_MS);
+  const staleLockMs = validatePositiveIntegerOption(options.staleLockMs, "--stale-lock-ms", DEFAULT_STALE_LOCK_MS);
+  const lockPath = getInboxLockFilePath(inboxFilePath);
+  const token = randomUUID2();
+  const payload = JSON.stringify({
+    schemaVersion: 1,
+    pid: process.pid,
+    token,
+    acquiredAt: (/* @__PURE__ */ new Date()).toISOString(),
+    inboxPath: basename3(inboxFilePath)
+  });
+  const deadline = Date.now() + lockTimeoutMs;
+  while (true) {
+    try {
+      const existingStat = await lstat2(lockPath);
+      if (existingStat.isSymbolicLink() || existingStat.isDirectory()) {
+        throw new InboxError("INBOX_SYMLINK_FORBIDDEN", `\u9700\u6C42\u6C60\u9501\u6587\u4EF6\u7981\u6B62\u4E3A\u7B26\u53F7\u94FE\u63A5\u6216\u76EE\u5F55\uFF1A${lockPath}`);
+      }
+      if (!existingStat.isFile()) {
+        throw new InboxError("INBOX_INVALID_INPUT", `\u9700\u6C42\u6C60\u9501\u6587\u4EF6\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A${lockPath}`);
+      }
+    } catch (error) {
+      if (error instanceof InboxError) throw error;
+      if (error.code !== "ENOENT") throw error;
+    }
+    let handle;
+    try {
+      handle = await open2(lockPath, "wx", 384);
+      await handle.writeFile(`${payload}
+`, "utf-8");
+      await handle.sync();
+      await handle.close();
+      handle = void 0;
+      break;
+    } catch (error) {
+      if (handle) {
+        await handle.close().catch(() => {
+        });
+        await unlink2(lockPath).catch(() => {
+        });
+      }
+      const code = error.code;
+      if (code !== "EEXIST") {
+        throw error;
+      }
+      const reclaimed = await tryReclaimStaleLock(lockPath, staleLockMs);
+      if (reclaimed) {
+        if (Date.now() >= deadline) {
+          throw new InboxError(
+            "INBOX_LOCK_TIMEOUT",
+            `\u7B49\u5F85\u9700\u6C42\u6C60\u6392\u4ED6\u9501\u8D85\u65F6\uFF08${lockTimeoutMs}ms\uFF09\uFF1A${lockPath}\uFF1B\u8BF7\u786E\u8BA4\u65E0\u5176\u4ED6\u5199\u5165\u8FDB\u7A0B\u540E\u91CD\u8BD5\u3002`
+          );
+        }
+        continue;
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw new InboxError(
+          "INBOX_LOCK_TIMEOUT",
+          `\u7B49\u5F85\u9700\u6C42\u6C60\u6392\u4ED6\u9501\u8D85\u65F6\uFF08${lockTimeoutMs}ms\uFF09\uFF1A${lockPath}\uFF1B\u8BF7\u786E\u8BA4\u65E0\u5176\u4ED6\u5199\u5165\u8FDB\u7A0B\u540E\u91CD\u8BD5\u3002`
+        );
+      }
+      const jitter = Math.floor(Math.random() * 15);
+      const waitMs = Math.min(remainingMs, LOCK_RETRY_MIN_MS + jitter, LOCK_RETRY_MAX_MS);
+      await sleepMs(waitMs);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try {
+      const stat3 = await lstat2(lockPath);
+      if (!stat3.isSymbolicLink() && stat3.isFile()) {
+        const raw = await readFile5(lockPath, "utf-8");
+        const parsed = parseLockRecord(raw);
+        if (parsed?.token === token) {
+          await unlink2(lockPath);
+        }
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") {
+      }
+    }
+  }
+}
+async function writeInboxRowsAtomic(workspaceRoot, inboxFilePath, rows) {
+  await assertNoInboxSymlinks(workspaceRoot, inboxFilePath, { checkLockFile: true });
+  const tmpPath = `${inboxFilePath}.tmp.${process.pid}.${randomUUID2()}`;
+  const serialized = rows.length > 0 ? `${rows.map((row) => JSON.stringify(row)).join("\n")}
+` : "";
+  let handle;
+  try {
+    handle = await open2(tmpPath, "wx", 384);
+    await handle.writeFile(serialized, "utf-8");
+    await handle.sync();
+    await handle.close();
+    handle = void 0;
+    await rename2(tmpPath, inboxFilePath);
+  } catch (error) {
+    if (handle) {
+      await handle.close().catch(() => {
+      });
+    }
+    await unlink2(tmpPath).catch(() => {
+    });
+    throw error;
+  }
+}
+function parseIdeaFromRawRow(parsed, inboxFilePath, lineNumber) {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.id !== "string" || typeof parsed.text !== "string") {
+    throw new InboxError("INBOX_CORRUPT_JSONL", `\u9700\u6C42\u6C60\u6587\u4EF6 ${inboxFilePath} \u7B2C ${lineNumber} \u884C\u7F3A\u5C11\u5FC5\u586B\u5B57\u7B26\u4E32\u5B57\u6BB5 id \u6216 text\u3002`);
+  }
+  let status;
+  if (parsed.status === void 0) {
+    status = "captured";
+  } else if (typeof parsed.status === "string" && parsed.status.trim().length > 0) {
+    status = parsed.status.trim();
+  } else {
+    throw new InboxError("INBOX_CORRUPT_JSONL", `\u9700\u6C42\u6C60\u6587\u4EF6 ${inboxFilePath} \u7B2C ${lineNumber} \u884C\u7684 status \u5B57\u6BB5\u975E\u6CD5\uFF08\u4E0D\u80FD\u4E3A\u7A7A\u6216\u975E\u5B57\u7B26\u4E32\uFF09\u3002`);
+  }
+  const optionalString = (key) => typeof parsed[key] === "string" && parsed[key].length > 0 ? parsed[key] : void 0;
+  const context = optionalString("context");
+  const promotedTo = optionalString("promotedTo");
+  const resolutionNote = optionalString("resolutionNote");
+  const resolvedAt = optionalString("resolvedAt");
+  const rejectedAt = optionalString("rejectedAt");
+  const updatedAt = optionalString("updatedAt");
+  return {
+    id: parsed.id,
+    text: parsed.text,
+    ...context ? { context } : {},
+    ...Array.isArray(parsed.tags) ? { tags: parsed.tags.filter((t) => typeof t === "string") } : {},
+    source: typeof parsed.source === "string" && parsed.source.length > 0 ? parsed.source : "workspace-inbox",
+    createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
+    status,
+    ...promotedTo ? { promotedTo } : {},
+    ...resolutionNote ? { resolutionNote } : {},
+    ...resolvedAt ? { resolvedAt } : {},
+    ...rejectedAt ? { rejectedAt } : {},
+    ...updatedAt ? { updatedAt } : {}
+  };
+}
+async function readRawInboxRows(inboxFilePath) {
+  try {
+    const stat3 = await lstat2(inboxFilePath);
+    if (stat3.isSymbolicLink()) {
+      throw new InboxError("INBOX_SYMLINK_FORBIDDEN", `\u9700\u6C42\u6C60\u6587\u4EF6\u7981\u6B62\u4E3A\u7B26\u53F7\u94FE\u63A5\uFF1A${inboxFilePath}`);
+    }
+    if (!stat3.isFile()) {
+      throw new InboxError("INBOX_INVALID_INPUT", `\u9700\u6C42\u6C60\u76EE\u6807\u8DEF\u5F84\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A${inboxFilePath}`);
+    }
+  } catch (error) {
+    if (error instanceof InboxError) throw error;
+    if (error.code === "ENOENT") {
+      return { rawRows: [], ideas: [] };
+    }
+    throw error;
+  }
   let raw;
   try {
     raw = await readFile5(inboxFilePath, "utf-8");
   } catch (error) {
     if (error.code === "ENOENT") {
-      return [];
+      return { rawRows: [], ideas: [] };
     }
     throw error;
   }
+  const rawRows = [];
   const ideas = [];
   const lines = raw.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
@@ -7622,21 +7940,19 @@ async function readInboxIdeasFile(inboxFilePath) {
     try {
       parsed = JSON.parse(line);
     } catch {
-      throw new Error(`\u6536\u4EF6\u7BB1\u6587\u4EF6 ${inboxFilePath} \u7B2C ${i + 1} \u884C\u4E0D\u662F\u5408\u6CD5 JSON\uFF0C\u8BF7\u5148\u68C0\u67E5\u6216\u4FEE\u590D\u8BE5\u884C\u3002`);
+      throw new InboxError("INBOX_CORRUPT_JSONL", `\u9700\u6C42\u6C60\u6587\u4EF6 ${inboxFilePath} \u7B2C ${i + 1} \u884C\u4E0D\u662F\u5408\u6CD5 JSON\uFF0C\u8BF7\u5148\u68C0\u67E5\u6216\u4FEE\u590D\u8BE5\u884C\u3002`);
     }
-    if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string" || typeof parsed.text !== "string") {
-      throw new Error(`\u6536\u4EF6\u7BB1\u6587\u4EF6 ${inboxFilePath} \u7B2C ${i + 1} \u884C\u7F3A\u5C11\u5FC5\u586B\u5B57\u7B26\u4E32\u5B57\u6BB5 id \u6216 text\u3002`);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new InboxError("INBOX_CORRUPT_JSONL", `\u9700\u6C42\u6C60\u6587\u4EF6 ${inboxFilePath} \u7B2C ${i + 1} \u884C\u5FC5\u987B\u662F JSON \u5BF9\u8C61\u3002`);
     }
-    ideas.push({
-      id: parsed.id,
-      text: parsed.text,
-      ...typeof parsed.context === "string" && parsed.context.length > 0 ? { context: parsed.context } : {},
-      ...Array.isArray(parsed.tags) ? { tags: parsed.tags.filter((t) => typeof t === "string") } : {},
-      source: typeof parsed.source === "string" && parsed.source.length > 0 ? parsed.source : "workspace-inbox",
-      createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
-      status: "captured"
-    });
+    const row = parsed;
+    rawRows.push(row);
+    ideas.push(parseIdeaFromRawRow(row, inboxFilePath, i + 1));
   }
+  return { rawRows, ideas };
+}
+async function readInboxIdeasFile(inboxFilePath) {
+  const { ideas } = await readRawInboxRows(inboxFilePath);
   return ideas;
 }
 function nextIdeaId(existing) {
@@ -7654,10 +7970,10 @@ async function addInboxIdea(options) {
   const workspaceRoot = resolve8(options.root ?? process.cwd());
   const text = typeof options.text === "string" ? options.text.trim() : "";
   if (!text) {
-    throw new Error('\u60F3\u6CD5\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\uFF1B\u8BF7\u4F20\u5165\u4E00\u53E5\u539F\u59CB\u60F3\u6CD5\u6587\u672C\uFF08\u4F8B\u5982\uFF1Aartifact-graph inbox add "\u5148\u4FDD\u5B58\u8DE8\u9879\u76EE\u60F3\u6CD5"\uFF09\u3002');
+    throw new InboxError("INBOX_INVALID_INPUT", '\u60F3\u6CD5\u5185\u5BB9\u4E0D\u80FD\u4E3A\u7A7A\uFF1B\u8BF7\u4F20\u5165\u4E00\u53E5\u539F\u59CB\u60F3\u6CD5\u6587\u672C\uFF08\u4F8B\u5982\uFF1Aartifact-graph inbox add "\u5148\u4FDD\u5B58\u8DE8\u9879\u76EE\u60F3\u6CD5"\uFF09\u3002');
   }
   const inboxPath = resolveInboxFilePath(workspaceRoot, options.inboxPath);
-  const existing = await readInboxIdeasFile(inboxPath);
+  await assertNoInboxSymlinks(workspaceRoot, inboxPath, { checkLockFile: true });
   const matchResult = await matchInboxIdea({
     root: workspaceRoot,
     inboxPath,
@@ -7669,37 +7985,231 @@ async function addInboxIdea(options) {
   const tags = options.tags?.map((tag) => tag.trim()).filter((tag) => tag.length > 0);
   const uniqueTags = tags && tags.length > 0 ? [...new Set(tags)] : void 0;
   const context = typeof options.context === "string" && options.context.trim().length > 0 ? options.context.trim() : void 0;
-  const idea = {
-    id: nextIdeaId(existing),
-    text,
-    ...context ? { context } : {},
-    ...uniqueTags ? { tags: uniqueTags } : {},
-    source: typeof options.source === "string" && options.source.trim().length > 0 ? options.source.trim() : "workspace-inbox",
-    createdAt: typeof options.createdAt === "string" && options.createdAt.trim().length > 0 ? options.createdAt.trim() : (/* @__PURE__ */ new Date()).toISOString(),
-    status: "captured"
-  };
   await mkdir4(dirname6(inboxPath), { recursive: true });
-  const handle = await open2(inboxPath, "a");
-  try {
-    await handle.writeFile(`${JSON.stringify(idea)}
-`, "utf-8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+  await assertNoInboxSymlinks(workspaceRoot, inboxPath, { checkLockFile: true });
+  const idea = await withInboxFileLock(
+    inboxPath,
+    async () => {
+      const { rawRows, ideas: existing } = await readRawInboxRows(inboxPath);
+      const created = {
+        id: nextIdeaId(existing),
+        text,
+        ...context ? { context } : {},
+        ...uniqueTags ? { tags: uniqueTags } : {},
+        source: typeof options.source === "string" && options.source.trim().length > 0 ? options.source.trim() : "workspace-inbox",
+        createdAt: typeof options.createdAt === "string" && options.createdAt.trim().length > 0 ? options.createdAt.trim() : (/* @__PURE__ */ new Date()).toISOString(),
+        status: "captured"
+      };
+      await writeInboxRowsAtomic(workspaceRoot, inboxPath, [
+        ...rawRows,
+        created
+      ]);
+      return created;
+    },
+    { lockTimeoutMs: options.lockTimeoutMs, staleLockMs: options.staleLockMs }
+  );
   return {
     ok: true,
     idea,
     inboxPath,
     related: matchResult.related,
     scaffoldTriggered: false,
-    note: "\u60F3\u6CD5\u5DF2\u6309 captured \u72B6\u6001\u4FDD\u5B58\u5728\u5DE5\u4F5C\u533A\u6536\u4EF6\u7BB1\u4E2D\uFF0C\u672A\u81EA\u52A8\u521D\u59CB\u5316\u5DE5\u7A0B\u914D\u7F6E\u3001\u89C4\u683C\u6216\u542F\u52A8\u5F00\u53D1\u3002"
+    note: "\u60F3\u6CD5\u5DF2\u6309 captured \u72B6\u6001\u4FDD\u5B58\u5728\u5DE5\u4F5C\u533A\u9700\u6C42\u6C60\u4E2D\uFF0C\u672A\u81EA\u52A8\u521D\u59CB\u5316\u5DE5\u7A0B\u914D\u7F6E\u3001\u89C4\u683C\u6216\u542F\u52A8\u5F00\u53D1\u3002"
+  };
+}
+function findUniqueIdeaIndex(ideas, id, inboxPath) {
+  const matches = [];
+  for (let i = 0; i < ideas.length; i += 1) {
+    if (ideas[i].id === id) matches.push(i);
+  }
+  if (matches.length === 0) {
+    throw new InboxError("INBOX_IDEA_NOT_FOUND", `\u9700\u6C42\u6C60\u6587\u4EF6 ${inboxPath} \u4E2D\u672A\u627E\u5230\u6761\u76EE ${id}\u3002`);
+  }
+  if (matches.length > 1) {
+    throw new InboxError("INBOX_DUPLICATE_ID", `\u9700\u6C42\u6C60\u6587\u4EF6 ${inboxPath} \u4E2D\u5B58\u5728 ${matches.length} \u6761\u91CD\u590D\u7F16\u53F7 ${id}\uFF0C\u5DF2\u62D2\u7EDD\u4FEE\u6539\u3002`);
+  }
+  return matches[0];
+}
+async function assertInboxFileExistsWithoutCreating(inboxPath) {
+  try {
+    const stat3 = await lstat2(inboxPath);
+    if (stat3.isSymbolicLink()) {
+      throw new InboxError("INBOX_SYMLINK_FORBIDDEN", `\u9700\u6C42\u6C60\u6587\u4EF6\u7981\u6B62\u4E3A\u7B26\u53F7\u94FE\u63A5\uFF1A${inboxPath}`);
+    }
+    if (!stat3.isFile()) {
+      throw new InboxError("INBOX_INVALID_INPUT", `\u9700\u6C42\u6C60\u76EE\u6807\u8DEF\u5F84\u4E0D\u662F\u666E\u901A\u6587\u4EF6\uFF1A${inboxPath}`);
+    }
+  } catch (error) {
+    if (error instanceof InboxError) throw error;
+    if (error.code === "ENOENT") {
+      throw new InboxError("INBOX_NOT_FOUND", `\u9700\u6C42\u6C60\u6587\u4EF6\u4E0D\u5B58\u5728\uFF1A${inboxPath}`);
+    }
+    throw error;
+  }
+}
+function validateOptionalTrimmedString(value, label) {
+  if (value === void 0) return void 0;
+  if (typeof value !== "string") {
+    throw new InboxError("INBOX_INVALID_INPUT", `\u53C2\u6570 ${label} \u5FC5\u987B\u4E3A\u5B57\u7B26\u4E32\u3002`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    throw new InboxError("INBOX_INVALID_INPUT", `\u53C2\u6570 ${label} \u4E0D\u80FD\u4E3A\u7A7A\u3002`);
+  }
+  return trimmed;
+}
+function validateOptionalIsoTimestamp(value, label) {
+  const trimmed = validateOptionalTrimmedString(value, label);
+  if (trimmed === void 0) return void 0;
+  if (Number.isNaN(Date.parse(trimmed))) {
+    throw new InboxError("INBOX_INVALID_INPUT", `\u53C2\u6570 ${label} \u5FC5\u987B\u662F\u5408\u6CD5 ISO \u65F6\u95F4\u6233\uFF08\u6536\u5230\uFF1A${trimmed}\uFF09\u3002`);
+  }
+  return trimmed;
+}
+async function resolveInboxIdea(options) {
+  const workspaceRoot = resolve8(options.root ?? process.cwd());
+  const id = typeof options.id === "string" ? options.id.trim() : "";
+  if (!id) {
+    throw new InboxError("INBOX_INVALID_INPUT", "\u8BF7\u63D0\u4F9B\u5F85\u6D41\u8F6C\u7684\u9700\u6C42\u6C60\u6761\u76EE\u7F16\u53F7\uFF08\u4F8B\u5982\uFF1Aartifact-graph inbox resolve IDEA-0001\uFF09\u3002");
+  }
+  const promotedTo = validateOptionalTrimmedString(options.promotedTo, "--promoted-to");
+  const note = validateOptionalTrimmedString(options.note, "--note");
+  const resolvedAt = validateOptionalIsoTimestamp(options.resolvedAt, "--resolved-at") ?? (/* @__PURE__ */ new Date()).toISOString();
+  if (options.status !== void 0 && options.status !== "promoted" && options.status !== "resolved") {
+    throw new InboxError("INBOX_INVALID_INPUT", `\u53C2\u6570 --status \u53D6\u503C\u975E\u6CD5\uFF08\u6536\u5230\uFF1A${String(options.status)}\uFF09\uFF1Binbox resolve \u4EC5\u652F\u6301 promoted \u6216 resolved\u3002`);
+  }
+  if (options.status === "promoted" && !promotedTo) {
+    throw new InboxError("INBOX_INVALID_INPUT", "\u72B6\u6001\u6D41\u8F6C\u4E3A promoted \u65F6\u5FC5\u987B\u63D0\u4F9B\u76EE\u6807\u9700\u6C42\u7F16\u53F7\uFF08--promoted-to\uFF09\u3002");
+  }
+  const inboxPath = resolveInboxFilePath(workspaceRoot, options.inboxPath);
+  await assertNoInboxSymlinks(workspaceRoot, inboxPath, { checkLockFile: true });
+  await assertInboxFileExistsWithoutCreating(inboxPath);
+  const { previousStatus, updatedIdea } = await withInboxFileLock(
+    inboxPath,
+    async () => {
+      await assertNoInboxSymlinks(workspaceRoot, inboxPath, { checkLockFile: true });
+      await assertInboxFileExistsWithoutCreating(inboxPath);
+      const { rawRows, ideas } = await readRawInboxRows(inboxPath);
+      const targetIndex = findUniqueIdeaIndex(ideas, id, inboxPath);
+      const current = ideas[targetIndex];
+      const currentRaw = rawRows[targetIndex];
+      const prevStatus = current.status;
+      let targetStatus;
+      if (options.status !== void 0) {
+        targetStatus = options.status;
+      } else if (prevStatus === "promoted") {
+        targetStatus = "resolved";
+      } else {
+        targetStatus = promotedTo ? "promoted" : "resolved";
+      }
+      const isAllowed = prevStatus === "captured" && (targetStatus === "promoted" || targetStatus === "resolved") || prevStatus === "promoted" && targetStatus === "resolved";
+      if (!isAllowed) {
+        throw new InboxError(
+          "INBOX_INVALID_TRANSITION",
+          `\u6761\u76EE ${id} \u5F53\u524D\u72B6\u6001\u4E3A ${prevStatus}\uFF0C\u4E0D\u5141\u8BB8\u6D41\u8F6C\u4E3A ${targetStatus}\u3002`
+        );
+      }
+      if (targetStatus === "promoted" && !promotedTo) {
+        throw new InboxError("INBOX_INVALID_INPUT", "\u72B6\u6001\u6D41\u8F6C\u4E3A promoted \u65F6\u5FC5\u987B\u63D0\u4F9B\u76EE\u6807\u9700\u6C42\u7F16\u53F7\uFF08--promoted-to\uFF09\u3002");
+      }
+      if (prevStatus === "promoted" && current.promotedTo && promotedTo && promotedTo !== current.promotedTo) {
+        throw new InboxError(
+          "INBOX_INVALID_INPUT",
+          `\u6761\u76EE ${id} \u5DF2\u5173\u8054\u76EE\u6807\u9700\u6C42 ${current.promotedTo}\uFF0C\u4E0D\u80FD\u5728\u529E\u7ED3\u65F6\u6539\u4E3A ${promotedTo}\u3002`
+        );
+      }
+      const finalPromotedTo = promotedTo ?? current.promotedTo;
+      const finalNote = note ?? current.resolutionNote;
+      const nextRaw = {
+        ...currentRaw,
+        status: targetStatus,
+        resolvedAt,
+        updatedAt: resolvedAt,
+        ...finalPromotedTo ? { promotedTo: finalPromotedTo } : {},
+        ...finalNote ? { resolutionNote: finalNote } : {}
+      };
+      const nextRows = rawRows.slice();
+      nextRows[targetIndex] = nextRaw;
+      await writeInboxRowsAtomic(workspaceRoot, inboxPath, nextRows);
+      return {
+        previousStatus: prevStatus,
+        updatedIdea: parseIdeaFromRawRow(nextRaw, inboxPath, targetIndex + 1)
+      };
+    },
+    { lockTimeoutMs: options.lockTimeoutMs, staleLockMs: options.staleLockMs }
+  );
+  return {
+    ok: true,
+    action: "resolve",
+    previousStatus,
+    idea: updatedIdea,
+    inboxPath,
+    scaffoldTriggered: false,
+    note: updatedIdea.status === "promoted" ? `\u6761\u76EE ${updatedIdea.id} \u5DF2\u5173\u8054\u76EE\u6807\u9700\u6C42 ${updatedIdea.promotedTo} \u5E76\u6807\u8BB0\u4E3A promoted\u3002` : `\u6761\u76EE ${updatedIdea.id} \u5DF2\u529E\u7ED3\u5E76\u6807\u8BB0\u4E3A resolved\u3002`
+  };
+}
+async function rejectInboxIdea(options) {
+  const workspaceRoot = resolve8(options.root ?? process.cwd());
+  const id = typeof options.id === "string" ? options.id.trim() : "";
+  if (!id) {
+    throw new InboxError("INBOX_INVALID_INPUT", '\u8BF7\u63D0\u4F9B\u5F85\u9A73\u56DE\u7684\u9700\u6C42\u6C60\u6761\u76EE\u7F16\u53F7\uFF08\u4F8B\u5982\uFF1Aartifact-graph inbox reject IDEA-0001 --note "\u539F\u56E0"\uFF09\u3002');
+  }
+  const note = typeof options.note === "string" ? options.note.trim() : "";
+  if (!note) {
+    throw new InboxError("INBOX_INVALID_INPUT", "\u9A73\u56DE\u60F3\u6CD5\u65F6\u5FC5\u987B\u63D0\u4F9B\u5904\u7F6E\u8BF4\u660E\uFF08--note \u6216 --reason\uFF09\u3002");
+  }
+  const rejectedAt = validateOptionalIsoTimestamp(options.rejectedAt, "--rejected-at") ?? (/* @__PURE__ */ new Date()).toISOString();
+  const inboxPath = resolveInboxFilePath(workspaceRoot, options.inboxPath);
+  await assertNoInboxSymlinks(workspaceRoot, inboxPath, { checkLockFile: true });
+  await assertInboxFileExistsWithoutCreating(inboxPath);
+  const { previousStatus, updatedIdea } = await withInboxFileLock(
+    inboxPath,
+    async () => {
+      await assertNoInboxSymlinks(workspaceRoot, inboxPath, { checkLockFile: true });
+      await assertInboxFileExistsWithoutCreating(inboxPath);
+      const { rawRows, ideas } = await readRawInboxRows(inboxPath);
+      const targetIndex = findUniqueIdeaIndex(ideas, id, inboxPath);
+      const current = ideas[targetIndex];
+      const currentRaw = rawRows[targetIndex];
+      const prevStatus = current.status;
+      if (prevStatus !== "captured") {
+        throw new InboxError(
+          "INBOX_INVALID_TRANSITION",
+          `\u6761\u76EE ${id} \u5F53\u524D\u72B6\u6001\u4E3A ${prevStatus}\uFF0C\u4EC5 captured \u6761\u76EE\u5141\u8BB8\u9A73\u56DE\u4E3A rejected\u3002`
+        );
+      }
+      const nextRaw = {
+        ...currentRaw,
+        status: "rejected",
+        resolutionNote: note,
+        rejectedAt,
+        updatedAt: rejectedAt
+      };
+      const nextRows = rawRows.slice();
+      nextRows[targetIndex] = nextRaw;
+      await writeInboxRowsAtomic(workspaceRoot, inboxPath, nextRows);
+      return {
+        previousStatus: prevStatus,
+        updatedIdea: parseIdeaFromRawRow(nextRaw, inboxPath, targetIndex + 1)
+      };
+    },
+    { lockTimeoutMs: options.lockTimeoutMs, staleLockMs: options.staleLockMs }
+  );
+  return {
+    ok: true,
+    action: "reject",
+    previousStatus,
+    idea: updatedIdea,
+    inboxPath,
+    scaffoldTriggered: false,
+    note: `\u6761\u76EE ${updatedIdea.id} \u5DF2\u5E26\u5904\u7F6E\u8BF4\u660E\u9A73\u56DE\u5E76\u6807\u8BB0\u4E3A rejected\u3002`
   };
 }
 async function listInboxIdeas(options = {}) {
   const workspaceRoot = resolve8(options.root ?? process.cwd());
   const limit = validatePositiveIntegerLimit(options.limit);
   const inboxPath = resolveInboxFilePath(workspaceRoot, options.inboxPath);
+  await assertNoInboxSymlinks(workspaceRoot, inboxPath);
   let ideas = await readInboxIdeasFile(inboxPath);
   const total = ideas.length;
   if (options.status) {
@@ -7953,14 +8463,41 @@ function renderInboxAddMarkdown(result) {
 }
 function renderInboxListMarkdown(result) {
   if (result.ideas.length === 0) {
-    return `\u6536\u4EF6\u7BB1\u6682\u65E0\u5339\u914D\u8BB0\u5F55\uFF08\u8DEF\u5F84\uFF1A\`${result.inboxPath}\`\uFF09\u3002
+    return `\u9700\u6C42\u6C60\u6682\u65E0\u5339\u914D\u8BB0\u5F55\uFF08\u8DEF\u5F84\uFF1A\`${result.inboxPath}\`\uFF09\u3002
 `;
   }
-  const lines = [`\u6536\u4EF6\u7BB1\u60F3\u6CD5\u5217\u8868\uFF08\u663E\u793A ${result.ideas.length} / \u5171 ${result.total} \u6761\uFF0C\u8DEF\u5F84\uFF1A\`${result.inboxPath}\`\uFF09\uFF1A`];
+  const lines = [`\u9700\u6C42\u6C60\u60F3\u6CD5\u5217\u8868\uFF08\u663E\u793A ${result.ideas.length} / \u5171 ${result.total} \u6761\uFF0C\u8DEF\u5F84\uFF1A\`${result.inboxPath}\`\uFF09\uFF1A`];
   for (const idea of result.ideas) {
     const tagPart = idea.tags && idea.tags.length > 0 ? ` [${idea.tags.join(", ")}]` : "";
-    lines.push(`- **${idea.id}** (\`${idea.status}\`, ${idea.createdAt})${tagPart}\uFF1A${idea.text}`);
+    const extraParts = [];
+    if (idea.promotedTo) extraParts.push(`\u5173\u8054\uFF1A${idea.promotedTo}`);
+    if (idea.resolutionNote) extraParts.push(`\u8BF4\u660E\uFF1A${idea.resolutionNote}`);
+    const extraSuffix = extraParts.length > 0 ? `\uFF08${extraParts.join("\uFF1B")}\uFF09` : "";
+    lines.push(`- **${idea.id}** (\`${idea.status}\`, ${idea.createdAt})${tagPart}\uFF1A${idea.text}${extraSuffix}`);
   }
+  return `${lines.join("\n")}
+`;
+}
+function renderInboxResolveMarkdown(result) {
+  const lines = [
+    `\u5DF2\u6D41\u8F6C\u60F3\u6CD5 **${result.idea.id}**\uFF08\`${result.previousStatus}\` \u2192 \`${result.idea.status}\`\uFF09`,
+    `- \u9700\u6C42\u6C60\u8DEF\u5F84\uFF1A\`${result.inboxPath}\``
+  ];
+  if (result.idea.promotedTo) lines.push(`- \u5173\u8054\u9700\u6C42\uFF1A\`${result.idea.promotedTo}\``);
+  if (result.idea.resolutionNote) lines.push(`- \u5904\u7F6E\u8BF4\u660E\uFF1A${result.idea.resolutionNote}`);
+  if (result.idea.resolvedAt) lines.push(`- \u6D41\u8F6C\u65F6\u95F4\uFF1A${result.idea.resolvedAt}`);
+  lines.push(`- \u8BF4\u660E\uFF1A${result.note}`);
+  return `${lines.join("\n")}
+`;
+}
+function renderInboxRejectMarkdown(result) {
+  const lines = [
+    `\u5DF2\u9A73\u56DE\u60F3\u6CD5 **${result.idea.id}**\uFF08\`${result.previousStatus}\` \u2192 \`${result.idea.status}\`\uFF09`,
+    `- \u9700\u6C42\u6C60\u8DEF\u5F84\uFF1A\`${result.inboxPath}\``,
+    `- \u5904\u7F6E\u8BF4\u660E\uFF1A${result.idea.resolutionNote ?? ""}`
+  ];
+  if (result.idea.rejectedAt) lines.push(`- \u9A73\u56DE\u65F6\u95F4\uFF1A${result.idea.rejectedAt}`);
+  lines.push(`- \u8BF4\u660E\uFF1A${result.note}`);
   return `${lines.join("\n")}
 `;
 }
@@ -7978,11 +8515,20 @@ function renderInboxMatchMarkdown(result) {
   return `${lines.join("\n")}
 `;
 }
-var DEFAULT_INBOX_RELATIVE_PATH, SKIP_DIRS, ARTIFACT_DIR_HINTS, ASCII_STOPWORDS, CJK_BOILERPLATE;
+var DEFAULT_INBOX_RELATIVE_PATH, INBOX_IDEA_STATUSES, InboxError, SKIP_DIRS, ARTIFACT_DIR_HINTS, ASCII_STOPWORDS, CJK_BOILERPLATE, DEFAULT_LOCK_TIMEOUT_MS, DEFAULT_STALE_LOCK_MS, LOCK_RETRY_MIN_MS, LOCK_RETRY_MAX_MS;
 var init_inbox = __esm({
   "src/inbox.ts"() {
     "use strict";
     DEFAULT_INBOX_RELATIVE_PATH = ".artifact-inbox/ideas.jsonl";
+    INBOX_IDEA_STATUSES = ["captured", "promoted", "resolved", "rejected"];
+    InboxError = class extends Error {
+      code;
+      constructor(code, message) {
+        super(message);
+        this.name = "InboxError";
+        this.code = code;
+      }
+    };
     SKIP_DIRS = /* @__PURE__ */ new Set([
       ".git",
       "node_modules",
@@ -8064,6 +8610,10 @@ var init_inbox = __esm({
       "\u4F7F\u7528",
       "\u7BA1\u7406"
     ]);
+    DEFAULT_LOCK_TIMEOUT_MS = 5e3;
+    DEFAULT_STALE_LOCK_MS = 3e4;
+    LOCK_RETRY_MIN_MS = 20;
+    LOCK_RETRY_MAX_MS = 60;
   }
 });
 
@@ -10359,7 +10909,7 @@ __export(restructure_exports, {
   recoverRestructure: () => recoverRestructure,
   restructureBoundaryFindings: () => restructureBoundaryFindings
 });
-import { createHash as createHash4, randomUUID as randomUUID2 } from "crypto";
+import { createHash as createHash4, randomUUID as randomUUID3 } from "crypto";
 import { lstat as lstat4, readFile as readFile7, readdir as readdir4, realpath as realpath2, stat } from "fs/promises";
 import { dirname as dirname8, isAbsolute as isAbsolute10, join as join14, posix, relative as relative7, resolve as resolve11 } from "path";
 import { fileURLToPath as fileURLToPath3 } from "url";
@@ -11231,7 +11781,7 @@ async function planRestructure(root, input) {
   const consumerCandidates = await scanConsumerCandidates(root, [...new Set(mapping.sources.map((source) => source.path))]);
   const plan = {
     schema_version: RESTRUCTURE_PLAN_SCHEMA_VERSION,
-    operation_id: randomUUID2(),
+    operation_id: randomUUID3(),
     validation_timeout_ms: RESTRUCTURE_VALIDATION_TIMEOUT_MS,
     request_digest: mapping.request_digest,
     mapping_digest: digestRestructureValue(mapping),
@@ -13633,6 +14183,8 @@ __export(index_exports, {
   GRAPH_DOMAIN_CODES: () => GRAPH_DOMAIN_CODES,
   GRAPH_PROVIDER_ENTRY: () => GRAPH_PROVIDER_ENTRY,
   GRAPH_PROVIDER_ID: () => GRAPH_PROVIDER_ID,
+  INBOX_IDEA_STATUSES: () => INBOX_IDEA_STATUSES,
+  InboxError: () => InboxError,
   MIN_PROMPT_CHARS: () => MIN_PROMPT_CHARS,
   PORTFOLIO_ALLOCATIONS_PATH: () => PORTFOLIO_ALLOCATIONS_PATH,
   PROFESSIONAL_CONCLUSION_OBJECT: () => PROFESSIONAL_CONCLUSION_OBJECT,
@@ -13700,6 +14252,7 @@ __export(index_exports, {
   getConfigDiagnostics: () => getConfigDiagnostics,
   getDefaultProfilePackRegistry: () => getDefaultProfilePackRegistry,
   getExternalEntryInfo: () => getExternalEntryInfo,
+  getInboxLockFilePath: () => getInboxLockFilePath,
   getProfilePack: () => getProfilePack,
   getTargetArtifactTypes: () => getTargetArtifactTypes,
   inspectRestructure: () => inspectRestructure,
@@ -13748,6 +14301,7 @@ __export(index_exports, {
   refreshBidirectionalAlignmentLocks: () => refreshBidirectionalAlignmentLocks,
   refreshVersionLock: () => refreshVersionLock,
   registerProfilePack: () => registerProfilePack,
+  rejectInboxIdea: () => rejectInboxIdea,
   renderBidirectionalAlignmentAuditMarkdown: () => renderBidirectionalAlignmentAuditMarkdown,
   renderBidirectionalAlignmentLockMarkdown: () => renderBidirectionalAlignmentLockMarkdown,
   renderCoverageBoundaryMarkdown: () => renderCoverageBoundaryMarkdown,
@@ -13756,6 +14310,8 @@ __export(index_exports, {
   renderInboxAddMarkdown: () => renderInboxAddMarkdown,
   renderInboxListMarkdown: () => renderInboxListMarkdown,
   renderInboxMatchMarkdown: () => renderInboxMatchMarkdown,
+  renderInboxRejectMarkdown: () => renderInboxRejectMarkdown,
+  renderInboxResolveMarkdown: () => renderInboxResolveMarkdown,
   renderMermaid: () => renderMermaid,
   renderPacketMarkdown: () => renderPacketMarkdown,
   renderPacketPrompt: () => renderPacketPrompt,
@@ -13774,6 +14330,7 @@ __export(index_exports, {
   resolveCliTarget: () => resolveCliTarget,
   resolveGitHookPath: () => resolveGitHookPath,
   resolveInboxFilePath: () => resolveInboxFilePath,
+  resolveInboxIdea: () => resolveInboxIdea,
   resolveMatrixEdges: () => resolveMatrixEdges,
   resolveNodeTimeView: () => resolveNodeTimeView,
   resolveRealRoot: () => resolveRealRoot,
@@ -13800,6 +14357,7 @@ __export(index_exports, {
   verifyDigest: () => verifyDigest,
   verifyMechanismResult: () => verifyMechanismResult,
   versionLockIssueSeverity: () => versionLockIssueSeverity,
+  withInboxFileLock: () => withInboxFileLock,
   writeGraphCache: () => writeGraphCache
 });
 import matter from "gray-matter";
@@ -18558,7 +19116,7 @@ __export(refactor_id_exports, {
   refactorId: () => refactorId,
   renderRefactorIdMarkdown: () => renderRefactorIdMarkdown
 });
-import { chmod as chmod2, readFile as readFile10, rename as rename2, rm, readdir as readdir6, stat as stat2, writeFile as writeFile6 } from "fs/promises";
+import { chmod as chmod2, readFile as readFile10, rename as rename3, rm, readdir as readdir6, stat as stat2, writeFile as writeFile6 } from "fs/promises";
 import { randomBytes } from "crypto";
 import { basename as basename7, dirname as dirname11, join as join18, relative as relative9 } from "path";
 import yaml6 from "js-yaml";
@@ -19028,7 +19586,7 @@ async function refactorId(options) {
       if (options.__injectRenameFailure?.(tempPath, targetPath)) {
         throw Object.assign(new Error(`injected rename failure: ${tempPath} -> ${targetPath}`), { code: "ERENAMEINJECTED" });
       }
-      await rename2(tempPath, targetPath);
+      await rename3(tempPath, targetPath);
       written.push({ path, original, originalMode });
     }
   } catch (error) {
@@ -20227,14 +20785,16 @@ async function runCli(argv, io = {}) {
       }
       case "inbox": {
         const subcommand = parsed.positional[0];
-        if (subcommand !== "add" && subcommand !== "list" && subcommand !== "match") {
-          err("\u7528\u6CD5\uFF1Aartifact-graph inbox <add|list|match> [options]\n");
+        if (subcommand !== "add" && subcommand !== "list" && subcommand !== "match" && subcommand !== "resolve" && subcommand !== "reject") {
+          err("\u7528\u6CD5\uFF1Aartifact-graph inbox <add|list|match|resolve|reject> [options]\n");
           return 1;
         }
         const allowedFlagsBySubcommand = {
-          add: /* @__PURE__ */ new Set(["root", "inbox", "format", "help", "text", "context", "tags", "tag", "source", "created-at", "limit", "min-score"]),
+          add: /* @__PURE__ */ new Set(["root", "inbox", "format", "help", "text", "context", "tags", "tag", "source", "created-at", "limit", "min-score", "lock-timeout-ms"]),
           list: /* @__PURE__ */ new Set(["root", "inbox", "format", "help", "status", "tag", "limit"]),
-          match: /* @__PURE__ */ new Set(["root", "inbox", "format", "help", "text", "context", "limit", "min-score"])
+          match: /* @__PURE__ */ new Set(["root", "inbox", "format", "help", "text", "context", "limit", "min-score"]),
+          resolve: /* @__PURE__ */ new Set(["root", "inbox", "format", "help", "id", "promoted-to", "status", "note", "resolved-at", "lock-timeout-ms"]),
+          reject: /* @__PURE__ */ new Set(["root", "inbox", "format", "help", "id", "note", "reason", "rejected-at", "lock-timeout-ms"])
         };
         const allowedFlags = allowedFlagsBySubcommand[subcommand];
         const allowedHint = [...allowedFlags].filter((name) => name !== "help").map((name) => `--${name}`).join(", ");
@@ -20269,6 +20829,17 @@ async function runCli(argv, io = {}) {
           }
           limitFlag = parsedLimit;
         }
+        let lockTimeoutMsFlag;
+        if (typeof parsed.flags["lock-timeout-ms"] === "string") {
+          const rawLockTimeout = parsed.flags["lock-timeout-ms"].trim();
+          const parsedLockTimeout = Number(rawLockTimeout);
+          if (!/^[1-9]\d*$/.test(rawLockTimeout) || !Number.isSafeInteger(parsedLockTimeout)) {
+            err(`\u53C2\u6570 --lock-timeout-ms \u5FC5\u987B\u4E3A\u6B63\u6574\u6570\uFF08\u6536\u5230\uFF1A"${parsed.flags["lock-timeout-ms"]}"\uFF09\uFF0C\u4F8B\u5982 --lock-timeout-ms 5000\u3002
+`);
+            return 1;
+          }
+          lockTimeoutMsFlag = parsedLockTimeout;
+        }
         let minScoreFlag;
         if (typeof parsed.flags["min-score"] === "string") {
           const rawMinScore = parsed.flags["min-score"].trim();
@@ -20285,7 +20856,7 @@ async function runCli(argv, io = {}) {
           const positionalText = parsed.positional.slice(1).join(" ").trim();
           const text = (textFromFlag ?? positionalText).trim();
           if (!text) {
-            err("\u7528\u6CD5\uFF1Aartifact-graph inbox add <text> [--context <note>] [--tags <t1,t2> | --tag <tag>...] [--source <src>] [--inbox <path>] [--format json|markdown]\n");
+            err("\u7528\u6CD5\uFF1Aartifact-graph inbox add <text> [--context <note>] [--tags <t1,t2> | --tag <tag>...] [--source <src>] [--inbox <path>] [--lock-timeout-ms <ms>] [--format json|markdown]\n");
             return 1;
           }
           const rawTagValues = [
@@ -20302,7 +20873,8 @@ async function runCli(argv, io = {}) {
             source: typeof parsed.flags.source === "string" ? parsed.flags.source : void 0,
             createdAt: typeof parsed.flags["created-at"] === "string" ? parsed.flags["created-at"] : void 0,
             limit: limitFlag,
-            minScore: minScoreFlag
+            minScore: minScoreFlag,
+            lockTimeoutMs: lockTimeoutMsFlag
           });
           out(format === "json" ? `${JSON.stringify(result2, null, 2)}
 ` : renderInboxAddMarkdown(result2));
@@ -20323,6 +20895,76 @@ async function runCli(argv, io = {}) {
           });
           out(format === "json" ? `${JSON.stringify(result2, null, 2)}
 ` : renderInboxListMarkdown(result2));
+          return 0;
+        }
+        if (subcommand === "resolve") {
+          if (parsed.positional.length > 2) {
+            err(`inbox resolve \u4E0D\u63A5\u53D7\u989D\u5916\u4F4D\u7F6E\u53C2\u6570\uFF1A"${parsed.positional.slice(2).join(" ")}"\uFF1B\u7528\u6CD5\uFF1Aartifact-graph inbox resolve <id> [--promoted-to <req-id>] [--status promoted|resolved] [--note <text>] [--resolved-at <iso>] [--inbox <path>] [--lock-timeout-ms <ms>] [--format json|markdown]
+`);
+            return 1;
+          }
+          const positionalId = typeof parsed.positional[1] === "string" ? parsed.positional[1].trim() : "";
+          const flagId = typeof parsed.flags.id === "string" ? parsed.flags.id.trim() : "";
+          if (positionalId && flagId && positionalId !== flagId) {
+            err(`inbox resolve \u6536\u5230\u51B2\u7A81\u7684\u6761\u76EE\u7F16\u53F7\uFF1A\u4F4D\u7F6E\u53C2\u6570 "${positionalId}" \u4E0E --id "${flagId}" \u4E0D\u4E00\u81F4\u3002
+`);
+            return 1;
+          }
+          const id = flagId || positionalId;
+          if (!id) {
+            err("\u7528\u6CD5\uFF1Aartifact-graph inbox resolve <id> [--promoted-to <req-id>] [--status promoted|resolved] [--note <text>] [--resolved-at <iso>] [--inbox <path>] [--lock-timeout-ms <ms>] [--format json|markdown]\n");
+            return 1;
+          }
+          const result2 = await resolveInboxIdea({
+            root,
+            inboxPath: inboxFlag,
+            id,
+            promotedTo: typeof parsed.flags["promoted-to"] === "string" ? parsed.flags["promoted-to"] : void 0,
+            status: typeof parsed.flags.status === "string" ? parsed.flags.status : void 0,
+            note: typeof parsed.flags.note === "string" ? parsed.flags.note : void 0,
+            resolvedAt: typeof parsed.flags["resolved-at"] === "string" ? parsed.flags["resolved-at"] : void 0,
+            lockTimeoutMs: lockTimeoutMsFlag
+          });
+          out(format === "json" ? `${JSON.stringify(result2, null, 2)}
+` : renderInboxResolveMarkdown(result2));
+          return 0;
+        }
+        if (subcommand === "reject") {
+          if (parsed.positional.length > 2) {
+            err(`inbox reject \u4E0D\u63A5\u53D7\u989D\u5916\u4F4D\u7F6E\u53C2\u6570\uFF1A"${parsed.positional.slice(2).join(" ")}"\uFF1B\u7528\u6CD5\uFF1Aartifact-graph inbox reject <id> (--note <text> | --reason <text>) [--rejected-at <iso>] [--inbox <path>] [--lock-timeout-ms <ms>] [--format json|markdown]
+`);
+            return 1;
+          }
+          const positionalId = typeof parsed.positional[1] === "string" ? parsed.positional[1].trim() : "";
+          const flagId = typeof parsed.flags.id === "string" ? parsed.flags.id.trim() : "";
+          if (positionalId && flagId && positionalId !== flagId) {
+            err(`inbox reject \u6536\u5230\u51B2\u7A81\u7684\u6761\u76EE\u7F16\u53F7\uFF1A\u4F4D\u7F6E\u53C2\u6570 "${positionalId}" \u4E0E --id "${flagId}" \u4E0D\u4E00\u81F4\u3002
+`);
+            return 1;
+          }
+          const id = flagId || positionalId;
+          const noteFlag = typeof parsed.flags.note === "string" ? parsed.flags.note.trim() : void 0;
+          const reasonFlag = typeof parsed.flags.reason === "string" ? parsed.flags.reason.trim() : void 0;
+          if (noteFlag !== void 0 && reasonFlag !== void 0 && noteFlag !== reasonFlag) {
+            err(`inbox reject \u53C2\u6570\u51B2\u7A81\uFF1A--note "${noteFlag}" \u4E0E --reason "${reasonFlag}" \u53D6\u503C\u4E0D\u4E00\u81F4\u3002
+`);
+            return 1;
+          }
+          const note = noteFlag ?? reasonFlag ?? "";
+          if (!id || !note) {
+            err("\u7528\u6CD5\uFF1Aartifact-graph inbox reject <id> (--note <text> | --reason <text>) [--rejected-at <iso>] [--inbox <path>] [--lock-timeout-ms <ms>] [--format json|markdown]\n");
+            return 1;
+          }
+          const result2 = await rejectInboxIdea({
+            root,
+            inboxPath: inboxFlag,
+            id,
+            note,
+            rejectedAt: typeof parsed.flags["rejected-at"] === "string" ? parsed.flags["rejected-at"] : void 0,
+            lockTimeoutMs: lockTimeoutMsFlag
+          });
+          out(format === "json" ? `${JSON.stringify(result2, null, 2)}
+` : renderInboxRejectMarkdown(result2));
           return 0;
         }
         const queryFromFlag = typeof parsed.flags.text === "string" ? parsed.flags.text : void 0;
@@ -21330,10 +21972,12 @@ Commands:
   alignment-lock [--root <dir>] [--portfolio-root <dir>] [--json] [--format json|markdown]
       \u5F53\u9AD8\u9636\u89C4\u5212\u4E0E\u4E0B\u6E38\u8BE6\u8BBE\u4E24\u7AEF\u6587\u4EF6\u5747\u771F\u5B9E\u5B58\u5728\u4E14\u5DF2\u58F0\u660E\u5BF9\u79F0\u7ED1\u5B9A\u65F6\uFF0C\u540C\u6B65\u5237\u65B0\u53CC\u5411 SHA-256 \u6458\u8981\u3002
   trace-version --target <type:id> [--format json|markdown] [--warning-only] [--strict-missing-lock] [--lock-path <path>]
-  inbox add <text> [--context <note>] [--tags <t1,t2> | --tag <tag>...] [--source <src>] [--inbox <path>] [--format json|markdown]
+  inbox add <text> [--context <note>] [--tags <t1,t2> | --tag <tag>...] [--source <src>] [--inbox <path>] [--lock-timeout-ms <ms>] [--format json|markdown]
   inbox list [--status <status>] [--tag <tag>] [--inbox <path>] [--limit <n>] [--format json|markdown]
   inbox match <query> [--context <note>] [--inbox <path>] [--limit <n>] [--min-score <0..1>] [--format json|markdown]
-      \u8F7B\u91CF\u8DE8\u9879\u76EE\u60F3\u6CD5\u6536\u4EF6\u7BB1\uFF1A\u65E0\u9700\u5148\u521D\u59CB\u5316\u5DE5\u7A0B\u914D\u7F6E\u5373\u53EF\u4FDD\u5B58\u539F\u59CB\u60F3\u6CD5\uFF08captured\uFF09\uFF0C\u5E76\u6309\u8BCD\u6CD5\u76F8\u4F3C\u5EA6\u63D0\u793A\u65E2\u6709\u8FD1\u4F3C\u60F3\u6CD5\u6216\u9700\u6C42\u3002
+  inbox resolve <id> [--promoted-to <req-id>] [--status promoted|resolved] [--note <text>] [--resolved-at <iso>] [--inbox <path>] [--lock-timeout-ms <ms>] [--format json|markdown]
+  inbox reject <id> (--note <text> | --reason <text>) [--rejected-at <iso>] [--inbox <path>] [--lock-timeout-ms <ms>] [--format json|markdown]
+      \u8F7B\u91CF\u8DE8\u9879\u76EE\u60F3\u6CD5\u9700\u6C42\u6C60\uFF1A\u652F\u6301\u96F6\u914D\u7F6E\u4FDD\u5B58\uFF08captured\uFF09\u3001\u67E5\u91CD\u68C0\u7D22\u3001\u5E76\u53D1\u6392\u4ED6\u9501\u4E0E\u539F\u5B50\u72B6\u6001\u6D41\u8F6C\uFF08promoted / resolved / rejected\uFF09\u3002
   hooks install-git [--hook pre-commit|pre-push|all] [--uninstall] [--format text|json]
   hooks uninstall [--hook pre-commit|pre-push|all] [--format text|json]
       \u5E42\u7B49\u79FB\u9664\u53D7\u7BA1 Git Hook \u7247\u6BB5\uFF0C\u5B8C\u6574\u4FDD\u7559\u7528\u6237\u81EA\u5B9A\u4E49 Hook \u5185\u5BB9\u4E0E\u6587\u4EF6\u6743\u9650\u3002

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 1.5.0
+
+### Added
+
+- Added `artifact-graph inbox resolve` and `artifact-graph inbox reject` CLI subcommands and programmatic APIs (`resolveInboxIdea`, `rejectInboxIdea`, `withInboxFileLock`, `getInboxLockFilePath`, `InboxError`) for atomic four-state transitions (`captured`, `promoted`, `resolved`, `rejected`) while preserving real persisted statuses and unknown historical fields (`R27` / `S-170`).
+- Added same-directory exclusive file locking (`${inboxPath}.lock` with `open('wx', 0o600)`, token-checked release, dead-PID and corrupt-lock reclamation, and configurable `--lock-timeout-ms`), temp-file atomic replacement (`sync` + `rename`), ISO timestamp validation, non-file lock guards, and strict in-workspace symlink blocking (`INBOX_SYMLINK_FORBIDDEN`) across `inbox add`, `inbox resolve`, and `inbox reject`.
+
+### Changed
+
+- Synchronized release coordinates in lockstep with `artifact-chain-assistant` 1.5.0 and reconciled requirement statuses (`R19`, `R21`–`R25` marked `released`; `R18` kept `approved`).
+
 ## 1.4.0
 
 ### Added

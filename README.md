@@ -15,8 +15,8 @@ agent claims implementation work is complete.
 > `inbox match`, `audit`, `check-professional` (without `--conclusion-output`), and `read-proof` do
 > not change project files. `--conclusion-output` creates one new proof file at an explicit absolute
 > path and never overwrites an existing proof. Commands including `init`, `scan`, `inbox add`,
-> `version-lock refresh`, `hooks install-git`, and `hooks uninstall` write locally only when
-> explicitly invoked.
+> `inbox resolve`, `inbox reject`, `version-lock refresh`, `hooks install-git`, and `hooks uninstall`
+> write locally only when explicitly invoked.
 
 <!-- release-skill:capability:safe-first-command -->
 > **Safe first command:** Inspect the installed CLI and project health before authorizing any
@@ -71,9 +71,11 @@ When capturing an unattached cross-project idea before choosing a repository or 
 npx artifact-graph inbox add "Bind review results to target file digests" --context "async review"
 npx artifact-graph inbox list
 npx artifact-graph inbox match "review target digests"
+npx artifact-graph inbox resolve IDEA-0001 --promoted-to R27 --note "accepted into requirement R27"
+npx artifact-graph inbox reject IDEA-0002 --reason "duplicate of existing item"
 ```
 
-Ideas are recorded in `.artifact-inbox/ideas.jsonl` with `status: "captured"`, surface lexically related stories/requirements across the workspace, and never trigger project scaffolding automatically.
+Ideas are recorded in `.artifact-inbox/ideas.jsonl` with `status: "captured"`, surface lexically related stories/requirements across the workspace, and never trigger project scaffolding automatically. Writes (`inbox add`, `inbox resolve`, and `inbox reject`) coordinate via an exclusive same-directory lock file (`${inboxPath}.lock`) and atomic temp-file replacement while preserving unknown historical fields and blocking symlinks and illegal status transitions.
 
 ## Common Workflows
 
@@ -194,7 +196,7 @@ A release file stores several method ids in a string array. `method:METH-1` is r
 - Add `--view current|planned|history|all` to `query`, `context`, or `packet` when a project maps
   statuses through `statusViews`. The default stays compatible with the unfiltered graph.
 - Inspect change impact without refreshing locks with `artifact-graph impact --worktree` (add `--triage` or run `artifact-graph triage` to separate editorial prose polish from substantive rule or contract changes).
-- Manage pluggable domain profile packs (`skill-family`, `software-engineering`, `portfolio-governance`) and multi-profile composition with `artifact-graph profile`.
+- Manage pluggable domain profile packs (`skill-family`, `software-engineering`, `portfolio-governance`, `process-governance`) and multi-profile composition with `artifact-graph profile`.
 - Report graph health, scan mapping, and the limits of behavior/release evidence with
   `artifact-graph coverage`. The command does not infer successful verification or publication.
 - Keep traceability freshness with `artifact-graph version-lock refresh` and `audit`. Tagged `.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`/`.py` test files must contain real test cases or assertions; comment-only empty shells are rejected.

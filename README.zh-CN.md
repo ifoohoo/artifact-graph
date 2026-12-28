@@ -7,7 +7,7 @@
 默认解析 Markdown 制品；项目注册自定义类型时也可声明 `format: json` 与 `idField`，将原始 JSON 文件直接纳入同一张图。对于尚未确定归属仓库的早期点子，还提供零配置的跨项目轻量收件箱（`artifact-graph inbox`）。
 
 <!-- release-skill:capability:external-write-boundary -->
-> **外部写入边界：** 安装 `artifact-graph` 不会修改目标项目，也不会向任何远端系统写入数据。`--help`、`doctor`、`validate`、`query`、`impact`、`coverage`、`inbox list`、`inbox match`、`version-lock audit`、不带 `--conclusion-output` 的 `check-professional` 以及 `read-proof` 均为纯只读命令。`--conclusion-output` 仅在显式指定的绝对路径排他创建一份新证明文件，绝不覆盖已有文件。只有显式执行 `init`、`scan`、`inbox add`、`version-lock refresh`、`hooks install-git` 或 `hooks uninstall` 等命令时，才会在本地受控路径写入文件。
+> **外部写入边界：** 安装 `artifact-graph` 不会修改目标项目，也不会向任何远端系统写入数据。`--help`、`doctor`、`validate`、`query`、`impact`、`coverage`、`inbox list`、`inbox match`、`version-lock audit`、不带 `--conclusion-output` 的 `check-professional` 以及 `read-proof` 均为纯只读命令。`--conclusion-output` 仅在显式指定的绝对路径排他创建一份新证明文件，绝不覆盖已有文件。只有显式执行 `init`、`scan`、`inbox add`、`inbox resolve`、`inbox reject`、`version-lock refresh`、`hooks install-git` 或 `hooks uninstall` 等命令时，才会在本地受控路径写入文件。
 
 <!-- release-skill:capability:safe-first-command -->
 > **安全的第一步：** 在授权初始化配置、刷新版本锁或安装 Git Hook 之前，先运行以下只读命令确认 CLI 与运行环境正常。
@@ -43,9 +43,11 @@ npm install --save-dev github:ifoohoo/artifact-graph
 npx artifact-graph inbox add "支持审阅结果绑定目标文件哈希，防止串单" --context "跨会话异步复审"
 npx artifact-graph inbox list
 npx artifact-graph inbox match "审阅结果防串单"
+npx artifact-graph inbox resolve IDEA-0001 --promoted-to R27 --note "已承接至正式需求 R27"
+npx artifact-graph inbox reject IDEA-0002 --reason "与既有需求重复"
 ```
 
-该流程默认写入 `.artifact-inbox/ideas.jsonl`（状态固定为 `captured`），不会生成 `artifact-graph.config.yaml`，也不会触发任何脚手架或开发动作。
+该流程默认写入 `.artifact-inbox/ideas.jsonl`（初始状态为 `captured`），不会生成 `artifact-graph.config.yaml`，也不会触发任何脚手架或开发动作。`inbox add`、`inbox resolve` 与 `inbox reject` 均通过同目录排他锁（`${inboxPath}.lock`）和临时文件原子替换落盘，无损保留未知历史字段，并拦截软链与非法状态跃迁。
 
 ### 场景 B：在目标仓库建立制品链与版本锁
 
@@ -152,7 +154,7 @@ allowedEdges:
 - **可复用的图专业证明**：`artifact-graph check-professional --root . --format json` 只读组合 `validate`、`version-lock audit` 与 `coverage`，不写图缓存；传入 `--conclusion-output <绝对路径>` 时排他生成证明文件。用 `artifact-graph read-proof --proof-root <root> --proof <相对路径> --format json` 核验本族证明（`GRAPH_CLEAR` 且范围完整时为 `pass`，其余问题或未完成为 `not_pass`，文件缺失/损坏或非本族证明为 `unavailable`；该证明与 Review Result Protocol 分属两套独立契约）。
 - **审阅结果校验与防串单**：`artifact-graph validate-review-result --file <path>` 校验协议结构与身份独立性；加上 `--verify-target-digests`（可配合 `--targets <p1,p2>` 或内联摘要映射）可强制比对目标文件当前字节的 SHA-256 摘要，拦截“审阅 JSON 语法合法，但目标文件已改动或串到了其他条目”的风险。
 - **上下文组装与影响面**：`artifact-graph context`、`artifact-graph packet` 生成受控实现上下文；配置 `statusViews` 后可加 `--view current|planned|history|all` 按时间视图筛选。`artifact-graph impact --worktree` 只读评估工作树改动的波及范围，配合 `artifact-graph triage` 或 `impact --triage` 可进一步区分纯文字润色免重审与实质规则/契约变更；`artifact-graph coverage` 报告图扫描与覆盖边界（不推断测试通过或发布完成）。
-- **可插拔领域画像包**：通过 `artifact-graph profile` 列出、预览并安全叠加 `skill-family`（L1→L2 阶梯与 `skill-family-test` 绑定）、`software-engineering`（Web/API/CLI/桌面形态与 `e2e-test` 等专业挂载）及 `portfolio-governance` 领域画像包，并支持将 `user_story` 作为一等图节点纳入追溯链。
+- **可插拔领域画像包**：通过 `artifact-graph profile` 列出、预览并安全叠加 `skill-family`（L1→L2 阶梯与 `skill-family-test` 绑定）、`software-engineering`（Web/API/CLI/桌面形态与 `e2e-test` 等专业挂载）、`portfolio-governance` 与 `process-governance`（轻量级企业业务流程治理与 `flow-architect` 契约衔接）四大领域画像包，并支持将 `user_story` 作为一等图节点纳入追溯链。
 - **版本锁与非代码知识资产锁维护**：`artifact-graph version-lock refresh` 与 `audit` 同时守护源码实现/测试验证边（`locks`）、跨文档有向关系（`artifactRelations`），以及由 `knowledgeAssets.globs` 或文档前置字段 `knowledge_assets` 声明的提示词模板、`SKILL.md` 与 `references/**` 等细粒度非代码资产 SHA-256 摘要（`assetLocks`，通过 `lstatSync` 强制拦截越界符号链接）。对带追溯注释的代码测试文件，引擎还会静态核验其包含真实测试用例或断言，拒绝纯注释空壳充当验证锁。旧版 1.0 锁文件缺少 `artifactRelations` 时视为空列表，运行一次 `refresh --all` 即可补齐完整基线。
 - **实现表面与双向一致性对齐**：项目配置 `implementationSurface`（`entryGlobs`、`excludeGlobs`、`requireCodeLocks`）后，可用 `artifact-graph alignment-audit [--root .] [--strict] [--format json|markdown]` 审计单仓入口认领，以及跨仓 `artifacts/portfolio-allocations.json` 与 `artifacts/upstream-bindings.json` 的对称绑定、血缘子集新鲜锁与只读收据（严格区分静态双锁齐备 `traceability_locked` 与具备真实测试执行通过收据的 `verified_satisfied`，并支持已吸纳条目声明 `allocationStatus: "absorbed"` 与 `absorbedBy` 承接仓）；显式运行 `artifact-graph alignment-lock` 同步互锁摘要。
 - **Git Hook 安装与幂等卸载**：`artifact-graph hooks install-git --hook all` 安装可选钩子；停用时执行 `artifact-graph hooks uninstall --hook all`，仅幂等移除受管片段并完整保留用户自定义的 Hook 命令与文件权限。
